@@ -419,6 +419,8 @@ _update_repo() {
     current_hash="$(_tree_hash "$repo")"
     [[ "$current_hash" == "$expected_hash" ]] ||
         _die "$label files have local changes; refusing to replace them"
+    chmod 0755 "$repo" ||
+        _die "could not make the installed $label snapshot readable"
     revision="$(_remote_revision main)" ||
         _die "could not retrieve the $label revision; check GitHub access and whether the main branch exists"
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || _die "could not determine the latest $label revision"
@@ -438,6 +440,10 @@ _update_repo() {
        -f "$stage/environment/asound.conf" ]] || {
         rm -rf -- "$stage" "$backup_root"
         _die "downloaded CARM snapshot is incomplete"
+    }
+    chmod 0755 "$stage" || {
+        rm -rf -- "$stage" "$backup_root"
+        _die "could not make the downloaded $label snapshot readable"
     }
     env_stage="$backup_root/environment.new"
     mkdir "$env_stage"

@@ -2,7 +2,7 @@
 
 **ChromeOS Application & Repository Manager**
 
-CARM is a Bash-based application manager for ChromeOS Linux environments. The manager and package recipes live on separate branches of one GitHub repository.
+CARM is a Bash-based application manager for ChromeOS Linux environments. The manager and package recipes live together on the `main` branch.
 
 ## Install
 
@@ -15,9 +15,9 @@ curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/carm-installer
 The installer installs the CARM command, the `carm uninstall` helper, and
 shared environment configuration. It does not install applications.
 
-CARM installs its manager files under:
+CARM installs its files under:
 
-- `/usr/local/share/carm/repo` contains the `main` branch.
+- `/usr/local/share/carm/repo` contains the `main` branch, including package recipes.
 
 Installed applications, when configured, remain under
 `/usr/local/share/carm/apps`.
@@ -51,7 +51,7 @@ carm <application-command>     # foreground/terminal launch
 
 ## Package recipes
 
-See `packages/README.md` and `examples/example-package.sh`.
+Recipes are stored in `packages/<name>/package.sh`.
 
 Package recipes are executable Bash code and must be treated as trusted code. Only install packages from repositories you trust. Checksums are strongly recommended; CARM warns when a package has no SHA-256 value.
 
@@ -62,9 +62,9 @@ every 15 minutes. If an update is available, CARM asks before downloading and
 activating it. Network errors, timeouts, and non-interactive invocations are
 silent. Updates are refused if local files in a managed snapshot have changed.
 
-`carm update` updates the CARM `main` snapshot. `carm update catalog` updates
-the application catalog from the `catalog` branch. `carm update apps` remains
-available as an alias.
+`carm update` updates the CARM and package-recipe snapshot from `main`.
+`carm update catalog` and `carm update apps` remain available as compatibility
+aliases; they also update the `main` snapshot.
 
 ## Important initial limitations
 

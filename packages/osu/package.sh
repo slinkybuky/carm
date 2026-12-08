@@ -1,0 +1,11 @@
+PKG_NAME="osu"
+PKG_VERSION="2026.1117.0-lazer"
+PKG_DESCRIPTION="osu! rhythm game"
+PKG_URL="https://github.com/ppy/osu/releases/latest/download/osu.AppImage"
+PKG_FILENAME="osu.AppImage"
+PKG_TYPE="appimage"
+PKG_EXECUTABLE="osu.AppImage"
+PKG_LAUNCHER_NAME="osu"
+PKG_DESKTOP_NAME="osu!"
+PKG_CATEGORY="Game"
+PKG_ENV=(APPIMAGE_EXTRACT_AND_RUN=1)

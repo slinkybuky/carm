@@ -61,7 +61,7 @@ get_revision() {
 download_branch() {
     local branch="$1" destination="$2" revision="$3" archive
     archive="$TEMP_ROOT/$branch.tar.gz"
-    printf 'Downloading the CARM manager snapshot...\n'
+    printf 'Downloading the CARM snapshot...\n'
     curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 120 \
         "https://codeload.github.com/$GITHUB_REPO/tar.gz/$revision" -o "$archive"
     mkdir -p "$destination"
@@ -112,6 +112,7 @@ download_branch main "$TEMP_ROOT/main-source" "$MAIN_REVISION"
 
 if [[ ! -f "$TEMP_ROOT/main-source/carm" ||
       ! -f "$TEMP_ROOT/main-source/carm-uninstaller.sh" ||
+      ! -d "$TEMP_ROOT/main-source/packages" ||
       ! -f "$TEMP_ROOT/main-source/environment/environment.sh" ||
       ! -f "$TEMP_ROOT/main-source/environment/asound.conf" ]]; then
     printf 'The downloaded main branch snapshot is missing required CARM files.\n' >&2
@@ -119,7 +120,7 @@ if [[ ! -f "$TEMP_ROOT/main-source/carm" ||
 fi
 
 mkdir "$TEMP_ROOT/repo"
-cp "$TEMP_ROOT/main-source/carm" "$TEMP_ROOT/main-source/carm-uninstaller.sh" "$TEMP_ROOT/repo/"
+cp -a "$TEMP_ROOT/main-source/." "$TEMP_ROOT/repo/"
 chmod 0755 "$TEMP_ROOT/repo/carm" "$TEMP_ROOT/repo/carm-uninstaller.sh"
 cp "$TEMP_ROOT/repo/carm" "$TEMP_ROOT/carm-command"
 chmod 0755 "$TEMP_ROOT/carm-command"

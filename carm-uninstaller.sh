@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+BASE="${CARM_ROOT:-/usr/local/share/carm}"
+BIN="${CARM_BIN_DIR:-/usr/local/bin}"
+
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-    printf 'Run as root.\n' >&2
+    printf 'Run this command with root privileges.\n' >&2
     exit 1
 fi
 printf 'This removes CARM itself, not installed applications.\n'
 read -r -p 'Continue? [y/N] ' answer
 [[ "${answer,,}" == y || "${answer,,}" == yes ]] || exit 0
-for launcher in /usr/local/bin/*; do
+for launcher in "$BIN"/*; do
     [[ -f "$launcher" ]] || continue
     if grep -q '^# CARM managed launcher$' "$launcher" 2>/dev/null; then
         rm -f -- "$launcher"
@@ -18,6 +21,7 @@ if [[ -n "${SUDO_USER:-}" ]]; then
     USER_HOME="$(getent passwd "$SUDO_USER" | awk -F: '{print $6}')"
     rm -f "$USER_HOME"/.local/share/applications/carm-*.desktop
 fi
-rm -f /usr/local/bin/carm
-rm -rf /usr/local/share/carm/repo /usr/local/share/carm/app-repo /usr/local/share/carm/environment
+rm -f "$BIN/carm"
+rm -rf "$BASE/repo" "$BASE/app-repo" "$BASE/environment"
+rm -f "$BASE/carm-uninstaller.sh"
 printf 'CARM manager removed. Application files and launchers were preserved.\n'

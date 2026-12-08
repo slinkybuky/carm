@@ -4,24 +4,21 @@ set -Eeuo pipefail
 GITHUB_REPO="${CARM_GITHUB_REPO:-slinkybuky/carm}"
 BASE="${CARM_ROOT:-/usr/local/share/carm}"
 REPO="$BASE/repo"
-APP_REPO="$BASE/app-repo"
 ENV_DIR="$BASE/environment"
 BIN="${CARM_BIN_DIR:-/usr/local/bin}"
 STATE="${CARM_STATE:-/var/lib/carm}"
 TEMP_ROOT=""
 BACKUP_ROOT=""
 HAD_REPO=0
-HAD_APP_REPO=0
 HAD_ENV=0
 INSTALLED_REPO=0
-INSTALLED_APP_REPO=0
 INSTALLED_ENV=0
 ACTIVATING=0
 COMMITTED=0
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     printf 'Run with root privileges:\n'
-    printf 'curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/install.sh | sudo bash\n'
+    printf 'curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/carm-installer.sh | sudo bash\n'
     exit 1
 fi
 
@@ -38,12 +35,25 @@ for tool in curl tar sha256sum; do
 done
 
 get_revision() {
-    local branch="$1" response revision
-    response="$(curl --fail --location --silent --show-error --connect-timeout 5 --max-time 10 \
-        "https://api.github.com/repos/$GITHUB_REPO/commits/$branch")" || return 1
-    revision="$(printf '%s\n' "$response" |
-        sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' |
+    local branch="$1" response revision status
+    response="$(mktemp "$TEMP_ROOT/revision.XXXXXX")"
+    status="$(curl --location --silent --show-error --connect-timeout 5 --max-time 10 \
+        --output "$response" --write-out '%{http_code}' \
+        "https://api.github.com/repos/$GITHUB_REPO/commits/$branch")" || {
+        rm -f -- "$response"
+        return 1
+    }
+    if [[ "$status" == 404 || "$status" == 422 ]]; then
+        rm -f -- "$response"
+        return 2
+    fi
+    if [[ "$status" != 200 ]]; then
+        rm -f -- "$response"
+        return 1
+    fi
+    revision="$(sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$response" |
         head -n 1)"
+    rm -f -- "$response"
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 1
     printf '%s\n' "$revision"
 }
@@ -51,7 +61,7 @@ get_revision() {
 download_branch() {
     local branch="$1" destination="$2" revision="$3" archive
     archive="$TEMP_ROOT/$branch.tar.gz"
-    printf 'Downloading the %s branch snapshot...\n' "$branch"
+    printf 'Downloading the CARM manager snapshot...\n'
     curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 120 \
         "https://codeload.github.com/$GITHUB_REPO/tar.gz/$revision" -o "$archive"
     mkdir -p "$destination"
@@ -74,12 +84,6 @@ cleanup() {
             elif (( ! HAD_REPO && INSTALLED_REPO )); then
                 rm -rf "$REPO"
             fi
-            if (( HAD_APP_REPO )) && [[ -e "$BACKUP_ROOT/app-repo" || -L "$BACKUP_ROOT/app-repo" ]]; then
-                rm -rf "$APP_REPO"
-                mv "$BACKUP_ROOT/app-repo" "$APP_REPO"
-            elif (( ! HAD_APP_REPO && INSTALLED_APP_REPO )); then
-                rm -rf "$APP_REPO"
-            fi
             if (( HAD_ENV )) && [[ -e "$BACKUP_ROOT/environment" || -L "$BACKUP_ROOT/environment" ]]; then
                 rm -rf "$ENV_DIR"
                 mv "$BACKUP_ROOT/environment" "$ENV_DIR"
@@ -95,33 +99,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$BASE" "$BIN" "$STATE" "$BASE/apps"
+mkdir -p "$BASE" "$BIN" "$STATE"
 TEMP_ROOT="$(mktemp -d "$BASE/.repo-install.XXXXXX")"
 BACKUP_ROOT="$(mktemp -d "$BASE/.repo-backup.XXXXXX")"
 
-printf 'Checking GitHub branch revisions...\n'
+printf 'Checking the CARM revision...\n'
 MAIN_REVISION="$(get_revision main)" || {
     printf 'Could not retrieve the main branch revision from GitHub.\n' >&2
     exit 1
 }
-APPS_REVISION="$(get_revision apps)" || {
-    printf 'Could not retrieve the apps branch revision from GitHub.\n' >&2
-    exit 1
-}
+download_branch main "$TEMP_ROOT/main-source" "$MAIN_REVISION"
 
-download_branch main "$TEMP_ROOT/repo" "$MAIN_REVISION"
-download_branch apps "$TEMP_ROOT/app-repo" "$APPS_REVISION"
-
-if [[ ! -f "$TEMP_ROOT/repo/carm" || ! -f "$TEMP_ROOT/repo/environment/environment.sh" ||
-      ! -f "$TEMP_ROOT/repo/environment/asound.conf" || ! -d "$TEMP_ROOT/app-repo/packages" ]]; then
-    printf 'The downloaded branch snapshots are missing required CARM files.\n' >&2
+if [[ ! -f "$TEMP_ROOT/main-source/carm" ||
+      ! -f "$TEMP_ROOT/main-source/carm-uninstaller.sh" ||
+      ! -f "$TEMP_ROOT/main-source/environment/environment.sh" ||
+      ! -f "$TEMP_ROOT/main-source/environment/asound.conf" ]]; then
+    printf 'The downloaded main branch snapshot is missing required CARM files.\n' >&2
     exit 1
 fi
 
-chmod 0755 "$TEMP_ROOT/repo/carm"
+mkdir "$TEMP_ROOT/repo"
+cp "$TEMP_ROOT/main-source/carm" "$TEMP_ROOT/main-source/carm-uninstaller.sh" "$TEMP_ROOT/repo/"
+chmod 0755 "$TEMP_ROOT/repo/carm" "$TEMP_ROOT/repo/carm-uninstaller.sh"
+printf '%s\n' "$MAIN_REVISION" > "$TEMP_ROOT/repo/.carm-revision"
+(
+    cd "$TEMP_ROOT/repo"
+    find . -type f ! -name .carm-revision ! -name .carm-tree-hash -print0 |
+        sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+) > "$TEMP_ROOT/repo/.carm-tree-hash"
 mkdir -p "$TEMP_ROOT/environment"
-cp "$TEMP_ROOT/repo/environment/environment.sh" "$TEMP_ROOT/environment/environment.sh"
-cp "$TEMP_ROOT/repo/environment/asound.conf" "$TEMP_ROOT/environment/asound.conf"
+cp "$TEMP_ROOT/main-source/environment/environment.sh" "$TEMP_ROOT/environment/environment.sh"
+cp "$TEMP_ROOT/main-source/environment/asound.conf" "$TEMP_ROOT/environment/asound.conf"
 chmod 0644 "$TEMP_ROOT/environment/"*
 
 if [[ -e "$BIN/carm" || -L "$BIN/carm" ]]; then
@@ -133,13 +141,10 @@ fi
 
 ACTIVATING=1
 if [[ -e "$REPO" || -L "$REPO" ]]; then mv "$REPO" "$BACKUP_ROOT/repo"; HAD_REPO=1; fi
-if [[ -e "$APP_REPO" || -L "$APP_REPO" ]]; then mv "$APP_REPO" "$BACKUP_ROOT/app-repo"; HAD_APP_REPO=1; fi
 if [[ -e "$ENV_DIR" || -L "$ENV_DIR" ]]; then mv "$ENV_DIR" "$BACKUP_ROOT/environment"; HAD_ENV=1; fi
 
 mv "$TEMP_ROOT/repo" "$REPO"
 INSTALLED_REPO=1
-mv "$TEMP_ROOT/app-repo" "$APP_REPO"
-INSTALLED_APP_REPO=1
 mv "$TEMP_ROOT/environment" "$ENV_DIR"
 INSTALLED_ENV=1
 ln -sfn "$REPO/carm" "$BIN/carm"
@@ -148,4 +153,4 @@ COMMITTED=1
 printf '\nCARM installed successfully.\n'
 printf 'Run: carm doctor\n'
 printf 'Manager snapshot: %s\n' "$REPO"
-printf 'Apps snapshot:    %s\n' "$APP_REPO"
+printf 'Uninstaller:      %s/carm-uninstaller.sh\n' "$REPO"

@@ -38,7 +38,12 @@ _load_package() {
     local name="$1" manifest
     [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
     manifest="$(_repo_dir)/packages/$name/package.sh"
-    [[ -f "$manifest" ]] || _die "package not found: $name"
+    if [[ ! -f "$manifest" ]]; then
+        if [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
+            _die "application catalog is unavailable; the apps branch has not been installed"
+        fi
+        _die "package not found: $name"
+    fi
     unset PKG_NAME PKG_VERSION PKG_DESCRIPTION PKG_URL PKG_FILENAME PKG_SHA256
     unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
     unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
@@ -188,7 +193,7 @@ _auto_update_check() {
                 label="application catalog"
                 branch="apps"
             fi
-            local_head="$(cat "$repo/.carm-revision" 2>/dev/null)" || continue
+            local_head="$(cat "$repo/.carm-revision" 2>/dev/null || true)"
             remote_head="$(_remote_revision "$branch")" || continue
             [[ "$remote_head" =~ ^[0-9a-f]{40}$ && "$local_head" != "$remote_head" ]] || continue
             [[ -t 0 && -t 1 ]] || continue
@@ -338,6 +343,10 @@ _list_packages() {
 }
 _search_packages() {
     local query="${1:-}" dir name description
+    if [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
+        _note "Application catalog unavailable; the apps branch has not been published or installed."
+        return 0
+    fi
     for dir in "$(_repo_dir)"/packages/*; do
         [[ -f "$dir/package.sh" ]] || continue
         name="$(basename "$dir")"
@@ -358,7 +367,8 @@ _update_repo() {
     current_hash="$(_tree_hash "$repo")"
     [[ "$current_hash" == "$expected_hash" ]] ||
         _die "$label files have local changes; refusing to replace them"
-    revision="$(_remote_revision "$branch")"
+    revision="$(_remote_revision "$branch")" ||
+        _die "could not retrieve the $label revision; check GitHub access and whether the $branch branch exists"
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || _die "could not determine the latest $label revision"
     [[ "$revision" != "$(cat "$repo/.carm-revision" 2>/dev/null)" ]] || {
         _note "$label is already up to date."
@@ -372,7 +382,8 @@ _update_repo() {
         _die "failed to download or extract the $label snapshot"
     }
     if [[ "$branch" == main ]]; then
-        [[ -f "$stage/carm" && -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
+        [[ -f "$stage/carm" && -f "$stage/carm-uninstaller.sh" &&
+           -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
             rm -rf -- "$stage" "$backup_root"
             _die "downloaded manager snapshot is incomplete"
         }
@@ -454,7 +465,13 @@ _doctor() {
     for tool in curl tar sha256sum; do
         if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
     done
-    if [[ -d "$CARM_APP_REPO/packages" ]]; then printf '[ok] application catalog snapshot exists\n'; else printf '[missing] application catalog snapshot is missing\n'; fi
+    if [[ -d "$CARM_APP_REPO/packages" && ! -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
+        printf '[ok] application catalog snapshot exists\n'
+    elif [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
+        printf '[--] application catalog is unavailable; manager commands remain usable\n'
+    else
+        printf '[--] application catalog snapshot is not installed\n'
+    fi
     if [[ -f "$CARM_REPO/.carm-revision" ]]; then printf '[ok] manager snapshot revision %s\n' "$(cat "$CARM_REPO/.carm-revision")"; else printf '[missing] manager snapshot revision is missing\n'; fi
     for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
         if [[ -n "${!var:-}" ]]; then printf '[ok] %s=%s\n' "$var" "${!var}"; else printf '[--] %s is unset\n' "$var"; fi
@@ -462,22 +479,9 @@ _doctor() {
     if [[ -f "$CARM_ENV_DIR/asound.conf" ]]; then printf '[ok] CARM ALSA configuration exists\n'; else printf '[--] CARM ALSA configuration not installed\n'; fi
 }
 _self_uninstall() {
-    _need_root
-    printf 'This will remove CARM itself. Installed applications will be left untouched.\n'
-    read -r -p "Uninstall CARM? [y/N] " answer
-    [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]] || { _note "Cancelled."; return; }
-    local launcher target_home
-    target_home="$(_target_home)"
-    for launcher in "$CARM_BIN_DIR"/*; do
-        [[ -f "$launcher" ]] || continue
-        if grep -q '^# CARM managed launcher$' "$launcher" 2>/dev/null; then
-            rm -f -- "$launcher"
-        fi
-    done
-    rm -f "$target_home"/.local/share/applications/carm-*.desktop
-    rm -f "$CARM_BIN_DIR/carm"
-    rm -rf "$CARM_REPO" "$CARM_APP_REPO" "$CARM_ENV_DIR"
-    _note "CARM removed. Application data remains installed, but CARM-managed launchers were removed."
+    local uninstaller="$CARM_REPO/carm-uninstaller.sh"
+    [[ -x "$uninstaller" ]] || _die "CARM uninstaller is missing: $uninstaller"
+    exec "$uninstaller"
 }
 _usage() {
     cat <<'EOF'
@@ -514,7 +518,7 @@ main() {
                 ;;
         esac
     fi
-    if [[ "$command" != "update" ]]; then
+    if [[ "$command" != "update" && "$command" != "uninstall" && "$command" != "remove" ]]; then
         _auto_update_check
     fi
     case "$command" in

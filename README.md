@@ -9,24 +9,18 @@ CARM is a Bash-based application manager for ChromeOS Linux environments. The ma
 Run this command from anywhere:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/carm-installer.sh | sudo bash
 ```
 
-The installer automatically:
+The installer installs the CARM command, the `carm uninstall` helper, and
+shared environment configuration. It does not install applications.
 
-- Downloads snapshots of the `main` and `apps` branches from GitHub using curl.
-- Installs CARM under `/usr/local/share/carm/repo`.
-- Creates the `/usr/local/bin/carm` command.
-- Installs the shared environment and ALSA configuration files.
-- Preserves existing application data and state when reinstalling.
-
-CARM keeps two independent branch snapshots:
+CARM installs its manager files under:
 
 - `/usr/local/share/carm/repo` contains the `main` branch.
-- `/usr/local/share/carm/app-repo` contains the `apps` branch.
 
-Installed applications remain under `/usr/local/share/carm/apps`, independent
-of both branch snapshots. Git is not required.
+Installed applications, when configured, remain under
+`/usr/local/share/carm/apps`.
 
 After installation, run:
 

@@ -46,6 +46,7 @@ _load_package() {
     unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
     unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
     unset PKG_ARGS PKG_UPDATE_STRATEGY PKG_CATEGORY PKG_MIME_TYPES PKG_LAUNCHER_NAME
+    unset PKG_APPIMAGE_EXTRACT
     unset CARM_GLOBAL_PATCH_COMMANDS
     CARM_GLOBAL_PATCH_COMMANDS=()
     global_patches="$package_root/packages/global-patches.sh"
@@ -68,6 +69,11 @@ _load_package() {
     [[ -n "${PKG_EXECUTABLE:-}" ]] || _die "$name: PKG_EXECUTABLE is required"
     [[ "${PKG_TYPE:-}" == "appimage" || "${PKG_TYPE:-}" == "archive" || "${PKG_TYPE:-}" == "file" ]] ||
         _die "$name: PKG_TYPE must be appimage, archive, or file"
+    PKG_APPIMAGE_EXTRACT="${PKG_APPIMAGE_EXTRACT:-false}"
+    [[ "$PKG_APPIMAGE_EXTRACT" == true || "$PKG_APPIMAGE_EXTRACT" == false ]] ||
+        _die "$name: PKG_APPIMAGE_EXTRACT must be true or false"
+    [[ "$PKG_APPIMAGE_EXTRACT" != true || "$PKG_TYPE" == appimage ]] ||
+        _die "$name: PKG_APPIMAGE_EXTRACT can only be used with PKG_TYPE=appimage"
     declare -p PKG_INSTALL_COMMANDS >/dev/null 2>&1 || PKG_INSTALL_COMMANDS=()
     declare -p PKG_PATCH_COMMANDS >/dev/null 2>&1 || PKG_PATCH_COMMANDS=()
     declare -p PKG_UNINSTALL_COMMANDS >/dev/null 2>&1 || PKG_UNINSTALL_COMMANDS=()
@@ -258,7 +264,7 @@ _install_package() {
             _die "$name: could not make the cached application directory accessible"
         [[ -f "$final_dir/$PKG_EXECUTABLE" ]] ||
             _die "$name: cached package is missing executable: $PKG_EXECUTABLE; reinstall the package"
-        chmod +x "$final_dir/$PKG_EXECUTABLE" ||
+        chmod 0755 "$final_dir/$PKG_EXECUTABLE" ||
             _die "$name: could not mark executable as executable: $PKG_EXECUTABLE"
         [[ -x "$final_dir/$PKG_EXECUTABLE" ]] ||
             _die "$name: executable is still not executable: $PKG_EXECUTABLE"
@@ -297,7 +303,24 @@ _install_package() {
     fi
     _note "Extracting package..."
     case "$PKG_TYPE" in
-        appimage|file) cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
+        appimage)
+            cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME"
+            if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
+                chmod 0755 "$stage/$PKG_FILENAME" ||
+                    _die "$name: could not prepare AppImage for extraction"
+                _note "Extracting AppImage into the managed application directory..."
+                (
+                    cd "$stage"
+                    "./$PKG_FILENAME" --appimage-extract
+                ) || _die "$name: AppImage extraction failed"
+                [[ -d "$stage/squashfs-root" ]] ||
+                    _die "$name: AppImage did not create squashfs-root"
+                chmod 0755 "$stage/squashfs-root" ||
+                    _die "$name: could not make extracted AppImage directory accessible"
+                rm -f -- "$stage/$PKG_FILENAME"
+            fi
+            ;;
+        file) cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
         archive)
             case "$PKG_FILENAME" in
                 *.tar.gz|*.tgz) tar -xzf "$DOWNLOAD_FILE" -C "$stage" ;;
@@ -321,7 +344,7 @@ _install_package() {
         cp -a "$package_dir/$PKG_ICON" "$stage/$PKG_ICON"
     fi
     [[ -f "$stage/$PKG_EXECUTABLE" ]] || _die "$name: executable not found after installation: $PKG_EXECUTABLE"
-    chmod +x "$stage/$PKG_EXECUTABLE" ||
+    chmod 0755 "$stage/$PKG_EXECUTABLE" ||
         _die "$name: could not mark executable as executable: $PKG_EXECUTABLE"
     [[ -x "$stage/$PKG_EXECUTABLE" ]] ||
         _die "$name: executable is still not executable: $PKG_EXECUTABLE"
@@ -376,6 +399,9 @@ _launch_package() {
     for entry in "${PKG_ENV[@]}"; do
         export "$entry"
     done
+    if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
+        export APPDIR="$current/squashfs-root"
+    fi
     if [[ -f "$CARM_ENV_DIR/environment.sh" ]]; then
         # shellcheck source=/dev/null
         source "$CARM_ENV_DIR/environment.sh"

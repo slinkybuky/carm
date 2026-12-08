@@ -59,6 +59,10 @@ Recipes are stored in `packages/<name>/package.sh`.
 
 Package recipes are executable Bash code and must be treated as trusted code. Only install packages from repositories you trust. Checksums are strongly recommended; CARM warns when a package has no SHA-256 value.
 
+AppImage recipes can set `PKG_APPIMAGE_EXTRACT=true` and point
+`PKG_EXECUTABLE` at `squashfs-root/AppRun` to extract the app into its managed
+version directory instead of unpacking to a temporary directory on each launch.
+
 Shared patch commands can be added to `packages/global-patches.sh` in the
 `CARM_GLOBAL_PATCH_COMMANDS` array. CARM runs them for every package before
 that package's `PKG_PATCH_COMMANDS`; commands receive `APP_NAME`, `APP_VERSION`,

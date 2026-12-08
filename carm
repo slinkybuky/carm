@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# CARM managed command
 set -Eeuo pipefail
 
 CARM_VERSION="0.1.0"
@@ -122,6 +123,23 @@ _download_branch() {
     rm -f -- "$archive"
     printf '%s\n' "$revision" > "$destination/.carm-revision"
     _tree_hash "$destination" > "$destination/.carm-tree-hash" || return 1
+}
+_stage_manager_command() {
+    local source="$1" target="$CARM_BIN_DIR/carm" staged="$2"
+    [[ -f "$source" ]] || { _warn "updated CARM command is missing: $source"; return 1; }
+    mkdir -p "$CARM_BIN_DIR"
+    if [[ -e "$target" || -L "$target" ]] &&
+       ! { [[ -L "$target" && "$(readlink "$target")" == "$CARM_REPO/carm" ]] ||
+           grep -q '^# CARM managed command$' "$target" 2>/dev/null; }; then
+        _warn "refusing to overwrite an unrelated command: $target"
+        return 1
+    fi
+    if ! cp -- "$source" "$staged"; then
+        rm -f -- "$staged"
+        _warn "could not stage the updated CARM command"
+        return 1
+    fi
+    chmod 0755 "$staged"
 }
 _target_home() {
     local user="${SUDO_USER:-}"
@@ -360,7 +378,7 @@ _search_packages() {
 _update_repo() {
     _need_root
     local repo="${1:-$CARM_REPO}" label="${2:-CARM}" branch="${3:-main}"
-    local stage backup_root current_hash expected_hash revision env_stage
+    local stage backup_root current_hash expected_hash revision env_stage command_stage
     local had_environment=0
     [[ -d "$repo" ]] || _die "$label installation is missing: $repo"
     expected_hash="$(cat "$repo/.carm-tree-hash" 2>/dev/null)" ||
@@ -392,6 +410,13 @@ _update_repo() {
         mkdir "$env_stage"
         cp "$stage/environment/environment.sh" "$stage/environment/asound.conf" "$env_stage/"
         chmod 0644 "$env_stage/"*
+        mkdir -p "$CARM_BIN_DIR"
+        command_stage="$(mktemp "$CARM_BIN_DIR/.carm.XXXXXX")"
+        if ! _stage_manager_command "$stage/carm" "$command_stage"; then
+            rm -rf -- "$stage" "$backup_root"
+            rm -f -- "$command_stage"
+            _die "could not prepare the updated CARM command"
+        fi
     else
         [[ -d "$stage/packages" ]] || {
             rm -rf -- "$stage" "$backup_root"
@@ -399,12 +424,14 @@ _update_repo() {
         }
     fi
     mv "$repo" "$backup_root/snapshot" || {
+        [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
         rm -rf -- "$stage" "$backup_root"
         _die "could not stage existing $label files"
     }
     if [[ "$branch" == main && ( -e "$CARM_ENV_DIR" || -L "$CARM_ENV_DIR" ) ]]; then
         if ! mv "$CARM_ENV_DIR" "$backup_root/environment"; then
             mv "$backup_root/snapshot" "$repo"
+            [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
             rm -rf -- "$stage" "$backup_root"
             _die "could not stage the existing CARM environment"
         fi
@@ -413,6 +440,7 @@ _update_repo() {
     if ! mv "$stage" "$repo"; then
         mv "$backup_root/snapshot" "$repo"
         if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
+        [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
         rm -rf -- "$stage" "$backup_root"
         _die "could not activate the new $label snapshot; restored the previous files"
     fi
@@ -423,8 +451,17 @@ _update_repo() {
             rm -rf -- "$repo"
             mv "$backup_root/snapshot" "$repo"
             if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
+            [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
             rm -rf -- "$backup_root"
             _die "could not activate the new CARM environment; restored the previous files"
+        fi
+        if ! mv -f -- "$command_stage" "$CARM_BIN_DIR/carm"; then
+            rm -f -- "$command_stage"
+            rm -rf -- "$repo" "$CARM_ENV_DIR"
+            mv "$backup_root/snapshot" "$repo"
+            if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
+            rm -rf -- "$backup_root"
+            _die "could not install the new CARM command; restored the previous version"
         fi
     fi
     rm -rf -- "$backup_root"

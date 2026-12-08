@@ -121,6 +121,8 @@ fi
 mkdir "$TEMP_ROOT/repo"
 cp "$TEMP_ROOT/main-source/carm" "$TEMP_ROOT/main-source/carm-uninstaller.sh" "$TEMP_ROOT/repo/"
 chmod 0755 "$TEMP_ROOT/repo/carm" "$TEMP_ROOT/repo/carm-uninstaller.sh"
+cp "$TEMP_ROOT/repo/carm" "$TEMP_ROOT/carm-command"
+chmod 0755 "$TEMP_ROOT/carm-command"
 printf '%s\n' "$MAIN_REVISION" > "$TEMP_ROOT/repo/.carm-revision"
 (
     cd "$TEMP_ROOT/repo"
@@ -133,7 +135,8 @@ cp "$TEMP_ROOT/main-source/environment/asound.conf" "$TEMP_ROOT/environment/asou
 chmod 0644 "$TEMP_ROOT/environment/"*
 
 if [[ -e "$BIN/carm" || -L "$BIN/carm" ]]; then
-    if [[ ! -L "$BIN/carm" || "$(readlink "$BIN/carm")" != "$REPO/carm" ]]; then
+    if ! { [[ -L "$BIN/carm" && "$(readlink "$BIN/carm")" == "$REPO/carm" ]] ||
+           grep -q '^# CARM managed command$' "$BIN/carm" 2>/dev/null; }; then
         printf 'Refusing to overwrite an existing command: %s/carm\n' "$BIN" >&2
         exit 1
     fi
@@ -147,7 +150,7 @@ mv "$TEMP_ROOT/repo" "$REPO"
 INSTALLED_REPO=1
 mv "$TEMP_ROOT/environment" "$ENV_DIR"
 INSTALLED_ENV=1
-ln -sfn "$REPO/carm" "$BIN/carm"
+mv -f "$TEMP_ROOT/carm-command" "$BIN/carm"
 COMMITTED=1
 
 printf '\nCARM installed successfully.\n'

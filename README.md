@@ -55,6 +55,11 @@ Recipes are stored in `packages/<name>/package.sh`.
 
 Package recipes are executable Bash code and must be treated as trusted code. Only install packages from repositories you trust. Checksums are strongly recommended; CARM warns when a package has no SHA-256 value.
 
+Shared patch commands can be added to `packages/global-patches.sh` in the
+`CARM_GLOBAL_PATCH_COMMANDS` array. CARM runs them for every package before
+that package's `PKG_PATCH_COMMANDS`; commands receive `APP_NAME`, `APP_VERSION`,
+and `APP_DIR` in their environment.
+
 ## Updates
 
 Interactive invocations check GitHub for newer branch revisions at most once

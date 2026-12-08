@@ -37,19 +37,29 @@ _repo_dir() {
     printf '%s\n' "$source"
 }
 _load_package() {
-    local name="$1" manifest
+    local name="$1" manifest package_root global_patches
     [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
-    manifest="$(_repo_dir)/packages/$name/package.sh"
+    package_root="$(_repo_dir)"
+    manifest="$package_root/packages/$name/package.sh"
     [[ -f "$manifest" ]] || _die "package not found: $name"
     unset PKG_NAME PKG_VERSION PKG_DESCRIPTION PKG_URL PKG_FILENAME PKG_SHA256
     unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
     unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
     unset PKG_ARGS PKG_UPDATE_STRATEGY PKG_CATEGORY PKG_MIME_TYPES PKG_LAUNCHER_NAME
-    # Package recipes are executable code from the configured, trusted repository.
-    # shellcheck source=/dev/null
+    unset CARM_GLOBAL_PATCH_COMMANDS
+    CARM_GLOBAL_PATCH_COMMANDS=()
+    global_patches="$package_root/packages/global-patches.sh"
+    # Package recipes and shared patches are executable code from the trusted repository.
+    if [[ -f "$global_patches" ]]; then
+        # shellcheck source=/dev/null
+        source "$global_patches"
+    fi
+    declare -p CARM_GLOBAL_PATCH_COMMANDS 2>/dev/null | grep -q '^declare -a ' ||
+        _die "$global_patches: CARM_GLOBAL_PATCH_COMMANDS must be an indexed array"
     PACKAGE_DIR="$(dirname -- "$manifest")"
     APP_DIR="${APP_DIR:-}"
     DOWNLOAD_FILE="${DOWNLOAD_FILE:-}"
+    # shellcheck source=/dev/null
     source "$manifest"
     [[ "${PKG_NAME:-}" == "$name" ]] || _die "manifest name mismatch: $manifest"
     [[ -n "${PKG_VERSION:-}" ]] || _die "$name: PKG_VERSION is required"
@@ -224,16 +234,30 @@ _auto_update_check() {
 }
 
 _install_package() {
-    local name="$1" stage download_dir final_dir old_link manifest_hash package_dir
+    local name="$1" stage download_dir final_dir old_link manifest_hash package_dir package_root
     local base="$CARM_APPS/$1"
     _need_root
     _load_package "$name"
     mkdir -p "$base/versions" "$CARM_STATE/tmp"
-    package_dir="$(_repo_dir)/packages/$name"
+    package_root="$(_repo_dir)"
+    package_dir="$package_root/packages/$name"
     PACKAGE_DIR="$package_dir"
-    manifest_hash="$(find "$package_dir" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+    manifest_hash="$(
+        {
+            find "$package_dir" -type f -print0 | sort -z | xargs -0 sha256sum
+            if [[ -f "$package_root/packages/global-patches.sh" ]]; then
+                sha256sum "$package_root/packages/global-patches.sh"
+            fi
+        } | sha256sum | awk '{print $1}'
+    )"
     final_dir="$base/versions/${PKG_VERSION}-r${manifest_hash:0:10}"
     if [[ -d "$final_dir" ]]; then
+        [[ -f "$final_dir/$PKG_EXECUTABLE" ]] ||
+            _die "$name: cached package is missing executable: $PKG_EXECUTABLE; reinstall the package"
+        chmod +x "$final_dir/$PKG_EXECUTABLE" ||
+            _die "$name: could not mark executable as executable: $PKG_EXECUTABLE"
+        [[ -x "$final_dir/$PKG_EXECUTABLE" ]] ||
+            _die "$name: executable is still not executable: $PKG_EXECUTABLE"
         ln -sfn "versions/$(basename -- "$final_dir")" "$base/current.new"
         mv -Tf "$base/current.new" "$base/current"
         _install_launcher "$name" "$PKG_LAUNCHER_NAME"
@@ -283,6 +307,8 @@ _install_package() {
     esac
     _note "Running install commands for $name..."
     _run_commands "install" "${PKG_INSTALL_COMMANDS[@]}"
+    _note "Applying shared patches for $name..."
+    _run_commands "global patch" "${CARM_GLOBAL_PATCH_COMMANDS[@]}"
     _note "Applying patches for $name..."
     _run_commands "patch" "${PKG_PATCH_COMMANDS[@]}"
     _note "Checking installed files..."
@@ -290,8 +316,11 @@ _install_package() {
         mkdir -p "$stage/$(dirname -- "$PKG_ICON")"
         cp -a "$package_dir/$PKG_ICON" "$stage/$PKG_ICON"
     fi
-    [[ -e "$stage/$PKG_EXECUTABLE" ]] || _die "$name: executable not found after installation: $PKG_EXECUTABLE"
-    chmod +x "$stage/$PKG_EXECUTABLE" 2>/dev/null || true
+    [[ -f "$stage/$PKG_EXECUTABLE" ]] || _die "$name: executable not found after installation: $PKG_EXECUTABLE"
+    chmod +x "$stage/$PKG_EXECUTABLE" ||
+        _die "$name: could not mark executable as executable: $PKG_EXECUTABLE"
+    [[ -x "$stage/$PKG_EXECUTABLE" ]] ||
+        _die "$name: executable is still not executable: $PKG_EXECUTABLE"
     mv "$stage" "$final_dir"
     stage=""
     _note "Activating $name $PKG_VERSION..."

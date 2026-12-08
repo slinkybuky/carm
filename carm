@@ -68,9 +68,17 @@ _load_package() {
     PKG_UPDATE_STRATEGY="${PKG_UPDATE_STRATEGY:-manifest}"
 }
 _run_commands() {
-    local command
+    local phase="$1" command index=0 total
+    shift
     local -a commands=("$@")
+    total="${#commands[@]}"
+    if (( total == 0 )); then
+        _note "  No $phase commands."
+        return 0
+    fi
     for command in "${commands[@]}"; do
+        index=$((index + 1))
+        _note "  [$phase $index/$total] $command"
         APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
         DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
         PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
@@ -240,10 +248,18 @@ _install_package() {
     export PACKAGE_DIR
     cleanup_install() { rm -rf -- "${stage:-}" "${download_dir:-}"; }
     trap cleanup_install EXIT
-    _note "Downloading $PKG_NAME $PKG_VERSION..."
+    _note "Preparing $PKG_NAME $PKG_VERSION..."
     _have curl || _die "curl is required"
-    curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
-        "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
+    _note "Downloading from $PKG_URL"
+    if [[ -t 2 ]]; then
+        curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar \
+            "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
+    else
+        curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+            "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
+    fi
+    _note "Download complete ($(wc -c < "$DOWNLOAD_FILE" | tr -d '[:space:]') bytes)."
+    _note "Verifying package..."
     if [[ -n "${PKG_SHA256:-}" ]]; then
         local actual
         actual="$(_hash_file "$DOWNLOAD_FILE")"
@@ -251,6 +267,7 @@ _install_package() {
     else
         _warn "$name: package has no SHA-256 checksum; download integrity is not verified"
     fi
+    _note "Extracting package..."
     case "$PKG_TYPE" in
         appimage|file) cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
         archive)
@@ -264,8 +281,11 @@ _install_package() {
             esac
             ;;
     esac
-    _run_commands "${PKG_INSTALL_COMMANDS[@]}"
-    _run_commands "${PKG_PATCH_COMMANDS[@]}"
+    _note "Running install commands for $name..."
+    _run_commands "install" "${PKG_INSTALL_COMMANDS[@]}"
+    _note "Applying patches for $name..."
+    _run_commands "patch" "${PKG_PATCH_COMMANDS[@]}"
+    _note "Checking installed files..."
     if [[ -n "${PKG_ICON:-}" && -f "$package_dir/$PKG_ICON" ]]; then
         mkdir -p "$stage/$(dirname -- "$PKG_ICON")"
         cp -a "$package_dir/$PKG_ICON" "$stage/$PKG_ICON"
@@ -274,6 +294,7 @@ _install_package() {
     chmod +x "$stage/$PKG_EXECUTABLE" 2>/dev/null || true
     mv "$stage" "$final_dir"
     stage=""
+    _note "Activating $name $PKG_VERSION..."
     old_link="$base/current"
     ln -sfn "versions/$(basename -- "$final_dir")" "$base/current.new"
     mv -Tf "$base/current.new" "$old_link"
@@ -296,7 +317,7 @@ _remove_package() {
     current="$(readlink -f "$base/current" 2>/dev/null || true)"
     if [[ -n "$current" && -d "$current" ]]; then
         APP_DIR="$current" DOWNLOAD_FILE=""
-        _run_commands "${PKG_UNINSTALL_COMMANDS[@]}"
+        _run_commands "uninstall" "${PKG_UNINSTALL_COMMANDS[@]}"
     fi
     launcher="${PKG_LAUNCHER_NAME:-$name}"
     target_home="$(_target_home)"

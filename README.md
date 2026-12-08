@@ -34,7 +34,7 @@ carm doctor
 carm
 carm install <package>
 carm uninstall <package>
-carm uninstall                 # prompts to uninstall CARM itself
+carm uninstall                 # prompts to remove CARM and its managed apps
 carm update
 carm upgrade
 carm list
@@ -48,6 +48,10 @@ carm doctor
 <application-command>          # generated launcher, detached
 carm <application-command>     # foreground/terminal launch
 ```
+
+`carm uninstall` removes CARM, its managed applications and versions, generated
+launchers, and CARM state. It runs each installed package's uninstall commands;
+application data outside CARM-managed directories is preserved.
 
 ## Package recipes
 

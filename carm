@@ -239,6 +239,8 @@ _install_package() {
     _need_root
     _load_package "$name"
     mkdir -p "$base/versions" "$CARM_STATE/tmp"
+    chmod 0755 "$CARM_APPS" "$base" "$base/versions" ||
+        _die "$name: could not make application directories accessible"
     package_root="$(_repo_dir)"
     package_dir="$package_root/packages/$name"
     PACKAGE_DIR="$package_dir"
@@ -252,6 +254,8 @@ _install_package() {
     )"
     final_dir="$base/versions/${PKG_VERSION}-r${manifest_hash:0:10}"
     if [[ -d "$final_dir" ]]; then
+        chmod 0755 "$final_dir" ||
+            _die "$name: could not make the cached application directory accessible"
         [[ -f "$final_dir/$PKG_EXECUTABLE" ]] ||
             _die "$name: cached package is missing executable: $PKG_EXECUTABLE; reinstall the package"
         chmod +x "$final_dir/$PKG_EXECUTABLE" ||
@@ -321,6 +325,8 @@ _install_package() {
         _die "$name: could not mark executable as executable: $PKG_EXECUTABLE"
     [[ -x "$stage/$PKG_EXECUTABLE" ]] ||
         _die "$name: executable is still not executable: $PKG_EXECUTABLE"
+    chmod 0755 "$stage" ||
+        _die "$name: could not make the installed application directory accessible"
     mv "$stage" "$final_dir"
     stage=""
     _note "Activating $name $PKG_VERSION..."
@@ -559,7 +565,7 @@ Usage:
   carm                         Show help
   carm <application> [args...] Launch an application in the terminal
   carm install [package]       Install a package (no name: show available packages)
-  carm uninstall [package]     Remove a package; no name: uninstall CARM itself
+  carm uninstall [package]     Remove a package; no name: remove CARM and managed apps
   carm run <package> [args...] Run an application in the terminal
   carm list                    List installed applications
   carm search [query]          Search available packages

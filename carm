@@ -31,7 +31,8 @@ _repo_dir() {
         return
     fi
     source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-    [[ -d "$source/packages" ]] || _die "cannot locate application catalog"
+    [[ -d "$source/packages" ]] ||
+        _die "application catalog is not installed; manager commands remain available"
     printf '%s\n' "$source"
 }
 _load_package() {
@@ -343,8 +344,8 @@ _list_packages() {
 }
 _search_packages() {
     local query="${1:-}" dir name description
-    if [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
-        _note "Application catalog unavailable; the catalog branch has not been published or installed."
+    if [[ ! -d "$CARM_APP_REPO/packages" && ! -d "$CARM_REPO/packages" ]]; then
+        _note "Application catalog is not installed; manager commands remain available."
         return 0
     fi
     for dir in "$(_repo_dir)"/packages/*; do

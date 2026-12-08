@@ -18,8 +18,10 @@ for launcher in "$BIN"/*; do
 done
 rm -f /root/.local/share/applications/carm-*.desktop
 if [[ -n "${SUDO_USER:-}" ]]; then
-    USER_HOME="$(getent passwd "$SUDO_USER" | awk -F: '{print $6}')"
-    rm -f "$USER_HOME"/.local/share/applications/carm-*.desktop
+    USER_HOME="$(awk -F: -v user="$SUDO_USER" '$1 == user { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    if [[ -n "$USER_HOME" ]]; then
+        rm -f "$USER_HOME"/.local/share/applications/carm-*.desktop
+    fi
 fi
 rm -f "$BIN/carm"
 rm -rf "$BASE/repo" "$BASE/app-repo" "$BASE/environment"

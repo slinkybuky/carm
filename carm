@@ -13,9 +13,11 @@ CARM_BIN_DIR="${CARM_BIN_DIR:-/usr/local/bin}"
 CARM_ENV_DIR="${CARM_ENV_DIR:-$CARM_ROOT/environment}"
 CARM_LOCK="${CARM_LOCK:-$CARM_STATE/update.lock}"
 CARM_NO_AUTO_UPDATE="${CARM_NO_AUTO_UPDATE:-0}"
+CARM_VERBOSE="${CARM_VERBOSE:-0}"
 
 _die() { printf 'carm: %s\n' "$*" >&2; exit 1; }
 _note() { printf '%s\n' "$*"; }
+_detail() { if [[ "$CARM_VERBOSE" == 1 ]]; then printf '%s\n' "$*"; fi; }
 _warn() { printf 'carm: %s\n' "$*" >&2; }
 _have() { command -v "$1" >/dev/null 2>&1; }
 _need_root() {
@@ -84,22 +86,39 @@ _load_package() {
     PKG_UPDATE_STRATEGY="${PKG_UPDATE_STRATEGY:-manifest}"
 }
 _run_commands() {
-    local phase="$1" command index=0 total
+    local phase="$1" command index=0 total output_file status
     shift
     local -a commands=("$@")
     total="${#commands[@]}"
     if (( total == 0 )); then
-        _note "  No $phase commands."
+        _detail "  No $phase commands."
         return 0
     fi
     for command in "${commands[@]}"; do
         index=$((index + 1))
-        _note "  [$phase $index/$total] $command"
-        APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
-        DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
-        PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
-        bash -Eeuo pipefail -c "$command" ||
-            _die "$PKG_NAME: package command failed: $command"
+        _note "  $phase step $index/$total..."
+        if [[ "$CARM_VERBOSE" == 1 ]]; then
+            _detail "  Command: $command"
+            APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+            DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
+            PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
+            bash -Eeuo pipefail -c "$command" ||
+                _die "$PKG_NAME: $phase command $index/$total failed"
+        else
+            output_file="$(mktemp "${TMPDIR:-/tmp}/carm-command.XXXXXX")" ||
+                _die "could not create temporary command output file"
+            if APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+                DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
+                PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
+                bash -Eeuo pipefail -c "$command" >"$output_file" 2>&1; then
+                rm -f -- "$output_file"
+            else
+                status=$?
+                cat -- "$output_file" >&2
+                rm -f -- "$output_file"
+                _die "$PKG_NAME: $phase command $index/$total failed (exit $status)"
+            fi
+        fi
     done
 }
 _hash_file() {
@@ -284,15 +303,17 @@ _install_package() {
     trap cleanup_install EXIT
     _note "Preparing $PKG_NAME $PKG_VERSION..."
     _have curl || _die "curl is required"
-    _note "Downloading from $PKG_URL"
-    if [[ -t 2 ]]; then
+    _note "Downloading $name..."
+    _detail "  URL: $PKG_URL"
+    if [[ "$CARM_VERBOSE" == 1 ]]; then
         curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar \
             "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
     else
         curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
             "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
     fi
-    _note "Download complete ($(wc -c < "$DOWNLOAD_FILE" | tr -d '[:space:]') bytes)."
+    _note "Download complete."
+    _detail "  Downloaded $(wc -c < "$DOWNLOAD_FILE" | tr -d '[:space:]') bytes."
     _note "Verifying package..."
     if [[ -n "${PKG_SHA256:-}" ]]; then
         local actual
@@ -590,6 +611,7 @@ CARM — ChromeOS Application & Repository Manager
 
 Usage:
   carm                         Show help
+  carm -v <command>            Show detailed output and package commands
   carm <application> [args...] Launch an application in the terminal
   carm install [package]       Install a package (no name: show available packages)
   carm uninstall [package]     Remove a package; no name: remove CARM and managed apps
@@ -608,7 +630,26 @@ Normal application launchers (e.g. firefox) run detached.
 EOF
 }
 main() {
-    local command="${1:-help}"
+    local command arg
+    local -a args=()
+    if [[ "${1:-}" == "-v" || "${1:-}" == "--verbose" ]]; then
+        CARM_VERBOSE=1
+        export CARM_VERBOSE
+        shift
+    fi
+    command="${1:-help}"
+    case "$command" in
+        install|uninstall|remove|upgrade|rollback|update)
+            for arg in "$@"; do
+                case "$arg" in
+                    -v|--verbose) CARM_VERBOSE=1; export CARM_VERBOSE ;;
+                    *) args+=("$arg") ;;
+                esac
+            done
+            set -- "${args[@]}"
+            command="${1:-help}"
+            ;;
+    esac
     if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
         case "$command" in
             update|upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@" ;;

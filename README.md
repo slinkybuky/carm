@@ -33,6 +33,7 @@ carm doctor
 ```bash
 carm
 carm install <package>
+carm -v install <package>    # show commands and detailed output
 carm uninstall <package>
 carm uninstall                 # prompts to remove CARM and its managed apps
 carm update
@@ -52,6 +53,10 @@ carm <application-command>     # foreground/terminal launch
 `carm uninstall` removes CARM, its managed applications and versions, generated
 launchers, and CARM state. It runs each installed package's uninstall commands;
 application data outside CARM-managed directories is preserved.
+
+Install and uninstall commands show concise progress by default. Pass `-v`
+before the command (for example, `carm -v install osu`) or after the package
+name (`carm install osu -v`) to show package commands and their detailed output.
 
 ## Package recipes
 

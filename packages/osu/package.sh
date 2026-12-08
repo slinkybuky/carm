@@ -52,12 +52,28 @@ PKG_INSTALL_COMMANDS=(
         mkdir -p "$extract_dir"
         if command -v dpkg-deb >/dev/null 2>&1; then
             dpkg-deb -x "$deb" "$extract_dir"
-        elif command -v ar >/dev/null 2>&1; then
-            if ! data_member="$(ar t "$deb" | grep -E "^data\\.tar\\.(xz|zst|gz|bz2)$" | head -n 1)"; then
-                printf "No supported data archive in Debian package\n" >&2
-                exit 1
-            fi
-            ar p "$deb" "$data_member" > "$dependency_dir/$data_member"
+        elif command -v dd >/dev/null 2>&1; then
+            archive_offset=8
+            data_member=""
+            while :; do
+                header="$(dd if="$deb" bs=1 skip="$archive_offset" count=58 2>/dev/null)"
+                [[ "${#header}" -eq 58 ]] || break
+                member_name="${header:0:16}"
+                member_name="${member_name%% *}"
+                member_name="${member_name%/}"
+                member_size="${header:48:10}"
+                member_size="${member_size// /}"
+                [[ "$member_size" =~ ^[0-9]+$ ]] || break
+                if [[ "$member_name" =~ ^data\.tar\.(xz|zst|gz|bz2)$ ]]; then
+                    data_member="$member_name"
+                    dd if="$deb" of="$dependency_dir/$data_member" bs=1 \
+                        skip="$((archive_offset + 60))" count="$member_size" 2>/dev/null
+                    break
+                fi
+                archive_offset=$((archive_offset + 60 + member_size + member_size % 2))
+            done
+            [[ -n "$data_member" ]] ||
+                { printf "No supported data archive in Debian package\n" >&2; exit 1; }
             case "$data_member" in
                 data.tar.xz) tar -xJf "$dependency_dir/$data_member" -C "$extract_dir" ;;
                 data.tar.zst) tar --zstd -xf "$dependency_dir/$data_member" -C "$extract_dir" ;;
@@ -65,7 +81,7 @@ PKG_INSTALL_COMMANDS=(
                 data.tar.bz2) tar -xjf "$dependency_dir/$data_member" -C "$extract_dir" ;;
             esac
         else
-            printf "Extracting Debian packages requires dpkg-deb or ar\n" >&2
+            printf "Extracting Debian packages requires dpkg-deb or dd\n" >&2
             exit 1
         fi
 

@@ -62,6 +62,9 @@ Package recipes are executable Bash code and must be treated as trusted code. On
 AppImage recipes can set `PKG_APPIMAGE_EXTRACT=true` and point
 `PKG_EXECUTABLE` at `squashfs-root/AppRun` to extract the app into its managed
 version directory instead of unpacking to a temporary directory on each launch.
+The osu! recipe also downloads `libstdc++6` from the configured Debian package
+repository and bundles its library in the app directory; it does not install
+that dependency system-wide.
 
 Shared patch commands can be added to `packages/global-patches.sh` in the
 `CARM_GLOBAL_PATCH_COMMANDS` array. CARM runs them for every package before

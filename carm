@@ -391,8 +391,9 @@ _launch_package() {
     local mode="$1" name="$2"; shift 2
     local base="$CARM_APPS/$name" current executable arg
     [[ -L "$base/current" || -d "$base/current" ]] || _die "application is not installed: $name"
-    _load_package "$name"
     current="$(readlink -f "$base/current")"
+    APP_DIR="$current"
+    _load_package "$name"
     executable="$current/$PKG_EXECUTABLE"
     [[ -x "$executable" ]] || _die "$name: executable is missing or not executable"
     # CARM's managed environment is loaded first; valid ChromeOS session values win.

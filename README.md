@@ -42,7 +42,7 @@ carm search [query]
 carm info <package>
 carm run <package> [args...]
 carm rollback <package>
-carm update apps
+carm update catalog
 carm doctor
 
 <application-command>          # generated launcher, detached
@@ -62,8 +62,9 @@ every 15 minutes. If an update is available, CARM asks before downloading and
 activating it. Network errors, timeouts, and non-interactive invocations are
 silent. Updates are refused if local files in a managed snapshot have changed.
 
-`carm update` updates the CARM `main` snapshot. `carm update apps` updates the
-independent application catalog `apps` snapshot.
+`carm update` updates the CARM `main` snapshot. `carm update catalog` updates
+the application catalog from the `catalog` branch. `carm update apps` remains
+available as an alias.
 
 ## Important initial limitations
 

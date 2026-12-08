@@ -40,7 +40,7 @@ _load_package() {
     manifest="$(_repo_dir)/packages/$name/package.sh"
     if [[ ! -f "$manifest" ]]; then
         if [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
-            _die "application catalog is unavailable; the apps branch has not been installed"
+            _die "application catalog is unavailable; the catalog branch has not been installed"
         fi
         _die "package not found: $name"
     fi
@@ -191,7 +191,7 @@ _auto_update_check() {
                 branch="main"
             else
                 label="application catalog"
-                branch="apps"
+                branch="catalog"
             fi
             local_head="$(cat "$repo/.carm-revision" 2>/dev/null || true)"
             remote_head="$(_remote_revision "$branch")" || continue
@@ -204,8 +204,8 @@ _auto_update_check() {
                 _update_repo "$repo" "$label" "$branch" || true
             elif _have sudo; then
                 command_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
-                if [[ "$branch" == apps ]]; then
-                    sudo -E "$command_path" update apps || true
+                if [[ "$branch" == catalog ]]; then
+                    sudo -E "$command_path" update catalog || true
                 else
                     sudo -E "$command_path" update || true
                 fi
@@ -344,7 +344,7 @@ _list_packages() {
 _search_packages() {
     local query="${1:-}" dir name description
     if [[ -f "$CARM_APP_REPO/.carm-catalog-unavailable" ]]; then
-        _note "Application catalog unavailable; the apps branch has not been published or installed."
+        _note "Application catalog unavailable; the catalog branch has not been published or installed."
         return 0
     fi
     for dir in "$(_repo_dir)"/packages/*; do
@@ -394,7 +394,7 @@ _update_repo() {
     else
         [[ -d "$stage/packages" ]] || {
             rm -rf -- "$stage" "$backup_root"
-            _die "downloaded apps snapshot is incomplete"
+            _die "downloaded catalog snapshot is incomplete"
         }
     fi
     mv "$repo" "$backup_root/snapshot" || {
@@ -497,7 +497,8 @@ Usage:
   carm search [query]          Search available packages
   carm info <package>          Show package information
   carm update                  Update CARM
-  carm update apps             Update the application catalog
+  carm update catalog         Update the application catalog
+  carm update apps            Alias for 'carm update catalog'
   carm upgrade [package]       Upgrade installed applications
   carm rollback <package>      Restore the previous installed version
   carm doctor                  Diagnose the environment
@@ -544,10 +545,10 @@ main() {
             shift
             if [[ $# -eq 0 ]]; then
                 _update_repo "$CARM_REPO" "CARM" main
-            elif [[ "$1" == "apps" ]]; then
-                _update_repo "$CARM_APP_REPO" "application catalog" apps
+            elif [[ "$1" == "catalog" || "$1" == "apps" ]]; then
+                _update_repo "$CARM_APP_REPO" "application catalog" catalog
             else
-                _die "usage: carm update [apps]"
+                _die "usage: carm update [catalog]"
             fi
             ;;
         upgrade) shift; _upgrade_packages "$@" ;;

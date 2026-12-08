@@ -6,9 +6,12 @@ BRANCH="${CARM_BRANCH:-main}"
 
 BASE="/usr/local/share/carm"
 REPO="$BASE/repo"
+APP_REPO="$BASE/app-repo"
 BIN="/usr/local/bin"
 STATE="/var/lib/carm"
-TEMP_REPO="$BASE/.repo-install"
+TEMP_ROOT="$BASE/.repo-install"
+TEMP_REPO="$TEMP_ROOT/repo"
+TEMP_APP_REPO="$TEMP_ROOT/app-repo"
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     printf 'Run with root privileges:\n'
@@ -48,13 +51,14 @@ install_git
 mkdir -p "$BASE" "$BIN" "$STATE" "$BASE/apps" "$BASE/environment"
 
 cleanup() {
-    rm -rf "$TEMP_REPO"
+    rm -rf "$TEMP_ROOT"
 }
 trap cleanup EXIT
 
 printf 'Downloading CARM from GitHub...\n'
 
-rm -rf "$TEMP_REPO"
+rm -rf "$TEMP_ROOT"
+mkdir -p "$TEMP_ROOT"
 
 git clone \
     --depth 1 \
@@ -67,21 +71,44 @@ if [[ ! -f "$TEMP_REPO/carm" || ! -f "$TEMP_REPO/environment/environment.sh" ]];
     exit 1
 fi
 
+printf 'Downloading the application catalog from GitHub...\n'
+git clone \
+    --depth 1 \
+    --branch apps \
+    "$REPO_URL" \
+    "$TEMP_APP_REPO"
+
+if [[ ! -d "$TEMP_APP_REPO/packages" ]]; then
+    printf 'The downloaded apps branch is missing the packages directory.\n' >&2
+    exit 1
+fi
+
 chmod 0755 "$TEMP_REPO/carm"
 
+BACKUP_ROOT="$BASE/.repo-backup"
+rm -rf "$BACKUP_ROOT"
+mkdir -p "$BACKUP_ROOT"
+
 if [[ -d "$REPO" ]]; then
-    BACKUP="$BASE/.repo-backup"
-    rm -rf "$BACKUP"
-    mv "$REPO" "$BACKUP"
+    mv "$REPO" "$BACKUP_ROOT/repo" || exit 1
+fi
+if ! mv "$TEMP_REPO" "$REPO"; then
+    [[ -d "$BACKUP_ROOT/repo" ]] && mv "$BACKUP_ROOT/repo" "$REPO"
+    exit 1
+fi
 
-    if ! mv "$TEMP_REPO" "$REPO"; then
-        mv "$BACKUP" "$REPO"
+if [[ -d "$APP_REPO" ]]; then
+    mv "$APP_REPO" "$BACKUP_ROOT/app-repo" || {
+        rm -rf "$REPO"
+        mv "$BACKUP_ROOT/repo" "$REPO" 2>/dev/null || true
         exit 1
-    fi
-
-    rm -rf "$BACKUP"
-else
-    mv "$TEMP_REPO" "$REPO"
+    }
+fi
+if ! mv "$TEMP_APP_REPO" "$APP_REPO"; then
+    [[ -d "$BACKUP_ROOT/app-repo" ]] && mv "$BACKUP_ROOT/app-repo" "$APP_REPO"
+    rm -rf "$REPO"
+    [[ -d "$BACKUP_ROOT/repo" ]] && mv "$BACKUP_ROOT/repo" "$REPO"
+    exit 1
 fi
 
 ln -sfn "$REPO/carm" "$BIN/carm"
@@ -92,6 +119,8 @@ cp "$REPO/environment/asound.conf" "$BASE/environment/asound.conf"
 chmod 0644 \
     "$BASE/environment/environment.sh" \
     "$BASE/environment/asound.conf"
+
+rm -rf "$BACKUP_ROOT"
 
 printf '\nCARM installed successfully.\n'
 printf 'Run: carm doctor\n'

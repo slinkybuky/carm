@@ -15,11 +15,20 @@ curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/install.sh | s
 The installer automatically:
 
 - Downloads the latest CARM repository from GitHub.
+- Downloads the independent `apps` application catalog branch.
 - Installs Git if it is missing.
 - Installs CARM under `/usr/local/share/carm/repo`.
 - Creates the `/usr/local/bin/carm` command.
 - Installs the shared environment and ALSA configuration files.
 - Preserves existing application data and state when reinstalling.
+
+CARM uses two independent checkouts of this repository:
+
+- `/usr/local/share/carm/repo` tracks the `main` branch.
+- `/usr/local/share/carm/app-repo` tracks the `apps` branch.
+
+Installed applications remain under `/usr/local/share/carm/apps`, independent
+of both repository checkouts.
 
 After installation, run:
 
@@ -41,6 +50,7 @@ carm search [query]
 carm info <package>
 carm run <package> [args...]
 carm rollback <package>
+carm update apps
 carm doctor
 
 <application-command>          # generated launcher, detached
@@ -57,7 +67,8 @@ Package recipes are executable Bash code and must be treated as trusted code. On
 
 Interactive invocations silently attempt a short `git fetch`. If the configured upstream branch has a fast-forward update, CARM asks whether to update. Network errors, timeouts, non-fast-forward changes, and non-interactive invocations are silent.
 
-`carm update` performs an explicit repository update.
+`carm update` updates the CARM `main` checkout. `carm update apps` updates the
+independent application catalog `apps` checkout.
 
 ## Important initial limitations
 

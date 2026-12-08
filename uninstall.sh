@@ -19,5 +19,5 @@ if [[ -n "${SUDO_USER:-}" ]]; then
     rm -f "$USER_HOME"/.local/share/applications/carm-*.desktop
 fi
 rm -f /usr/local/bin/carm
-rm -rf /usr/local/share/carm/repo /usr/local/share/carm/environment
+rm -rf /usr/local/share/carm/repo /usr/local/share/carm/app-repo /usr/local/share/carm/environment
 printf 'CARM manager removed. Application files and launchers were preserved.\n'

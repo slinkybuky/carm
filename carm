@@ -5,6 +5,7 @@ CARM_VERSION="0.1.0"
 CARM_REPO_URL="${CARM_REPO_URL:-https://github.com/slinkybuky/carm.git}"
 CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
 CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
+CARM_APP_REPO="${CARM_APP_REPO:-$CARM_ROOT/app-repo}"
 CARM_APPS="${CARM_APPS:-$CARM_ROOT/apps}"
 CARM_STATE="${CARM_STATE:-/var/lib/carm}"
 CARM_BIN_DIR="${CARM_BIN_DIR:-/usr/local/bin}"
@@ -20,14 +21,18 @@ _need_root() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || _die "this operation needs root; rerun with sudo"
 }
 _repo_dir() {
+    local source
+    if [[ -d "$CARM_APP_REPO/packages" ]]; then
+        printf '%s\n' "$CARM_APP_REPO"
+        return
+    fi
     if [[ -d "$CARM_REPO/packages" ]]; then
         printf '%s\n' "$CARM_REPO"
-    else
-        local source
-        source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-        [[ -d "$source/packages" ]] || _die "cannot locate CARM repository"
-        printf '%s\n' "$source"
+        return
     fi
+    source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    [[ -d "$source/packages" ]] || _die "cannot locate application catalog"
+    printf '%s\n' "$source"
 }
 _load_package() {
     local name="$1" manifest
@@ -41,6 +46,8 @@ _load_package() {
     # Package recipes are executable code from the configured, trusted repository.
     # shellcheck source=/dev/null
     PACKAGE_DIR="$(dirname -- "$manifest")"
+    APP_DIR="${APP_DIR:-}"
+    DOWNLOAD_FILE="${DOWNLOAD_FILE:-}"
     source "$manifest"
     [[ "${PKG_NAME:-}" == "$name" ]] || _die "manifest name mismatch: $manifest"
     [[ -n "${PKG_VERSION:-}" ]] || _die "$name: PKG_VERSION is required"
@@ -126,34 +133,44 @@ _write_desktop_entry() {
 }
 _auto_update_check() {
     [[ "$CARM_NO_AUTO_UPDATE" == "1" ]] && return 0
-    [[ -d "$CARM_REPO/.git" ]] || return 0
     _have git || return 0
     local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/carm"
     mkdir -p "$cache_dir" 2>/dev/null || return 0
     if ! mkdir "$cache_dir/update-check.lock" 2>/dev/null; then return 0; fi
     (
         trap 'rmdir "$cache_dir/update-check.lock" 2>/dev/null || true' EXIT
-        local branch local_head remote_head answer
-        branch="$(git -C "$CARM_REPO" symbolic-ref --quiet --short HEAD 2>/dev/null)" || exit 0
-        [[ -n "$branch" ]] || exit 0
-        local_head="$(git -C "$CARM_REPO" rev-parse HEAD 2>/dev/null)" || exit 0
-        remote_head="$(GIT_TERMINAL_PROMPT=0 timeout 5 git -C "$CARM_REPO" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null | awk 'NR==1 {print $1}')" || exit 0
-        [[ -n "$remote_head" && "$local_head" != "$remote_head" ]] || exit 0
-        [[ -t 0 && -t 1 ]] || exit 0
-        printf '\nCARM update available.\n'
-        read -r -p "Update CARM and package definitions now? [Y/n] " answer || exit 0
-        case "${answer,,}" in n|no) exit 0 ;; esac
-        if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-            if git -C "$CARM_REPO" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-               git -C "$CARM_REPO" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-                printf 'CARM updated. Continuing...\n\n'
+        local now last stamp
+        now="$(date +%s)"
+        last="$(cat "$cache_dir/last-check" 2>/dev/null || printf 0)"
+        [[ "$last" =~ ^[0-9]+$ ]] || last=0
+        if (( now - last < 900 )); then exit 0; fi
+        printf '%s\n' "$now" > "$cache_dir/last-check" 2>/dev/null || true
+
+        local repo label branch local_head remote_head answer
+        for repo in "$CARM_REPO" "$CARM_APP_REPO"; do
+            [[ -d "$repo/.git" ]] || continue
+            if [[ "$repo" == "$CARM_REPO" ]]; then label="CARM"; else label="application catalog"; fi
+            branch="$(git -C "$repo" symbolic-ref --quiet --short HEAD 2>/dev/null)" || continue
+            [[ -n "$branch" ]] || continue
+            local_head="$(git -C "$repo" rev-parse HEAD 2>/dev/null)" || continue
+            remote_head="$(GIT_TERMINAL_PROMPT=0 timeout 5 git -C "$repo" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null | awk 'NR==1 {print $1}')" || continue
+            [[ -n "$remote_head" && "$local_head" != "$remote_head" ]] || continue
+            [[ -t 0 && -t 1 ]] || continue
+            printf '\n%s update available.\n' "$label"
+            read -r -p "Update $label now? [Y/n] " answer || continue
+            case "${answer,,}" in n|no) continue ;; esac
+            if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+                git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    git -C "$repo" merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    git -C "$repo" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    printf '%s updated. Continuing...\n\n' "$label"
+            elif _have sudo; then
+                sudo git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    sudo git -C "$repo" merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    sudo git -C "$repo" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+                    printf '%s updated. Continuing...\n\n' "$label"
             fi
-        elif _have sudo; then
-            if sudo git -C "$CARM_REPO" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-               sudo git -C "$CARM_REPO" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-                printf 'CARM updated. Continuing...\n\n'
-            fi
-        fi
+        done
     ) || true
 }
 
@@ -297,13 +314,16 @@ _search_packages() {
 }
 _update_repo() {
     _need_root
-    local repo branch
-    repo="$(_repo_dir)"
+    local repo="${1:-$CARM_REPO}" label="${2:-CARM}" branch
     [[ -d "$repo/.git" ]] || _die "CARM was not installed from a Git checkout"
-    branch="$(git -C "$repo" branch --show-current)"
+    branch="$(git -C "$repo" symbolic-ref --quiet --short HEAD)" || _die "$label checkout has no active branch"
+    [[ -z "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] ||
+        _die "$label checkout has local changes; refusing to overwrite them"
     GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --prune origin "$branch" || _die "repository fetch failed"
+    git -C "$repo" merge-base --is-ancestor HEAD "origin/$branch" >/dev/null 2>&1 ||
+        _die "update failed; remote is not a fast-forward for $label"
     git -C "$repo" merge --ff-only "origin/$branch" || _die "update failed; local checkout was not changed"
-    _note "CARM repository updated."
+    _note "$label updated."
 }
 _upgrade_packages() {
     local name
@@ -327,11 +347,17 @@ _rollback_package() {
     [[ -n "$previous" ]] || _die "no previous version available for $name"
     ln -sfn "versions/$(basename "$previous")" "$base/current.new"
     mv -Tf "$base/current.new" "$base/current"
+    _load_package "$name"
+    _install_launcher "$name" "$PKG_LAUNCHER_NAME"
+    _write_desktop_entry "$name" "$previous"
     _note "Rolled back $name to $(basename "$previous")."
 }
 _doctor() {
     printf 'CARM %s\n' "$CARM_VERSION"
-    printf 'Repository: %s\n' "$(_repo_dir)"
+    printf 'Manager repository: %s\n' "$CARM_REPO"
+    printf 'Apps repository:    %s\n' "$CARM_APP_REPO"
+    if [[ -d "$CARM_APP_REPO/packages" ]]; then printf '[ok] application catalog checkout exists\n'; else printf '[missing] application catalog checkout is missing\n'; fi
+    if [[ -d "$CARM_REPO/.git" ]]; then printf '[ok] manager checkout exists\n'; else printf '[missing] manager checkout is missing\n'; fi
     printf 'Apps:       %s\n' "$CARM_APPS"
     printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
     for tool in git curl tar; do
@@ -357,7 +383,7 @@ _self_uninstall() {
     done
     rm -f "$target_home"/.local/share/applications/carm-*.desktop
     rm -f "$CARM_BIN_DIR/carm"
-    rm -rf "$CARM_REPO" "$CARM_ENV_DIR"
+    rm -rf "$CARM_REPO" "$CARM_APP_REPO" "$CARM_ENV_DIR"
     _note "CARM removed. Application data remains installed, but CARM-managed launchers were removed."
 }
 _usage() {
@@ -373,7 +399,8 @@ Usage:
   carm list                    List installed applications
   carm search [query]          Search available packages
   carm info <package>          Show package information
-  carm update                  Update the CARM repository
+  carm update                  Update CARM
+  carm update apps             Update the application catalog
   carm upgrade [package]       Upgrade installed applications
   carm rollback <package>      Restore the previous installed version
   carm doctor                  Diagnose the environment
@@ -411,10 +438,21 @@ main() {
         info)
             [[ $# -ge 2 ]] || _die "usage: carm info <package>"
             _load_package "$2"
-            printf '%s — %s\nVersion: %s\nDownload: %s\nType: %s\n' \
-                "$PKG_NAME" "${PKG_DESCRIPTION:-}" "$PKG_VERSION" "$PKG_URL" "$PKG_TYPE"
+            local status="not installed"
+            [[ -L "$CARM_APPS/$PKG_NAME/current" || -d "$CARM_APPS/$PKG_NAME/current" ]] && status="installed"
+            printf '%s — %s\nVersion: %s\nStatus: %s\nDownload: %s\nType: %s\n' \
+                "$PKG_NAME" "${PKG_DESCRIPTION:-}" "$PKG_VERSION" "$status" "$PKG_URL" "$PKG_TYPE"
             ;;
-        update) _update_repo ;;
+        update)
+            shift
+            if [[ $# -eq 0 ]]; then
+                _update_repo "$CARM_REPO" "CARM"
+            elif [[ "$1" == "apps" ]]; then
+                _update_repo "$CARM_APP_REPO" "application catalog"
+            else
+                _die "usage: carm update [apps]"
+            fi
+            ;;
         upgrade) shift; _upgrade_packages "$@" ;;
         rollback)
             [[ $# -ge 2 ]] || _die "usage: carm rollback <package>"

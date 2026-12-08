@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 CARM_VERSION="0.1.0"
-CARM_REPO_URL="${CARM_REPO_URL:-https://github.com/slinkybuky/carm.git}"
+CARM_GITHUB_REPO="${CARM_GITHUB_REPO:-slinkybuky/carm}"
 CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
 CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
 CARM_APP_REPO="${CARM_APP_REPO:-$CARM_ROOT/app-repo}"
@@ -85,6 +85,38 @@ _hash_file() {
 _safe_desktop_value() {
     printf '%s' "$1" | tr -d '\r\n'
 }
+_remote_revision() {
+    local branch="$1" response
+    response="$(curl --fail --location --silent --show-error --connect-timeout 3 --max-time 6 \
+        "https://api.github.com/repos/$CARM_GITHUB_REPO/commits/$branch" 2>/dev/null)" || return 1
+    printf '%s\n' "$response" | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1
+}
+_tree_hash() {
+    local directory="$1"
+    (
+        cd "$directory"
+        find . -type f ! -name .carm-revision ! -name .carm-tree-hash -print0 |
+            sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+    )
+}
+_download_branch() {
+    local branch="$1" destination="$2" revision="$3" archive
+    [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+    archive="$(mktemp "${TMPDIR:-/tmp}/carm-branch.XXXXXX.tar.gz")"
+    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 120 \
+        "https://codeload.github.com/$CARM_GITHUB_REPO/tar.gz/$revision" -o "$archive"; then
+        rm -f -- "$archive"
+        return 1
+    fi
+    mkdir -p "$destination"
+    if ! tar -xzf "$archive" --strip-components=1 -C "$destination"; then
+        rm -f -- "$archive"
+        return 1
+    fi
+    rm -f -- "$archive"
+    printf '%s\n' "$revision" > "$destination/.carm-revision"
+    _tree_hash "$destination" > "$destination/.carm-tree-hash" || return 1
+}
 _target_home() {
     local user="${SUDO_USER:-}"
     if [[ -n "$user" ]] && _have getent; then
@@ -133,42 +165,45 @@ _write_desktop_entry() {
 }
 _auto_update_check() {
     [[ "$CARM_NO_AUTO_UPDATE" == "1" ]] && return 0
-    _have git || return 0
+    _have curl || return 0
     local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/carm"
     mkdir -p "$cache_dir" 2>/dev/null || return 0
     if ! mkdir "$cache_dir/update-check.lock" 2>/dev/null; then return 0; fi
     (
         trap 'rmdir "$cache_dir/update-check.lock" 2>/dev/null || true' EXIT
-        local now last stamp
+        local now last
         now="$(date +%s)"
         last="$(cat "$cache_dir/last-check" 2>/dev/null || printf 0)"
         [[ "$last" =~ ^[0-9]+$ ]] || last=0
         if (( now - last < 900 )); then exit 0; fi
         printf '%s\n' "$now" > "$cache_dir/last-check" 2>/dev/null || true
 
-        local repo label branch local_head remote_head answer
+        local repo label branch local_head remote_head answer command_path
         for repo in "$CARM_REPO" "$CARM_APP_REPO"; do
-            [[ -d "$repo/.git" ]] || continue
-            if [[ "$repo" == "$CARM_REPO" ]]; then label="CARM"; else label="application catalog"; fi
-            branch="$(git -C "$repo" symbolic-ref --quiet --short HEAD 2>/dev/null)" || continue
-            [[ -n "$branch" ]] || continue
-            local_head="$(git -C "$repo" rev-parse HEAD 2>/dev/null)" || continue
-            remote_head="$(GIT_TERMINAL_PROMPT=0 timeout 5 git -C "$repo" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null | awk 'NR==1 {print $1}')" || continue
-            [[ -n "$remote_head" && "$local_head" != "$remote_head" ]] || continue
+            [[ -d "$repo" ]] || continue
+            if [[ "$repo" == "$CARM_REPO" ]]; then
+                label="CARM"
+                branch="main"
+            else
+                label="application catalog"
+                branch="apps"
+            fi
+            local_head="$(cat "$repo/.carm-revision" 2>/dev/null)" || continue
+            remote_head="$(_remote_revision "$branch")" || continue
+            [[ "$remote_head" =~ ^[0-9a-f]{40}$ && "$local_head" != "$remote_head" ]] || continue
             [[ -t 0 && -t 1 ]] || continue
             printf '\n%s update available.\n' "$label"
             read -r -p "Update $label now? [Y/n] " answer || continue
             case "${answer,,}" in n|no) continue ;; esac
             if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-                git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    git -C "$repo" merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    git -C "$repo" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    printf '%s updated. Continuing...\n\n' "$label"
+                _update_repo "$repo" "$label" "$branch" || true
             elif _have sudo; then
-                sudo git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    sudo git -C "$repo" merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    sudo git -C "$repo" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1 &&
-                    printf '%s updated. Continuing...\n\n' "$label"
+                command_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+                if [[ "$branch" == apps ]]; then
+                    sudo -E "$command_path" update apps || true
+                else
+                    sudo -E "$command_path" update || true
+                fi
             fi
         done
     ) || true
@@ -241,7 +276,7 @@ _install_package() {
     mkdir -p "$CARM_STATE/installed"
     printf 'name=%q\nversion=%q\nmanifest_revision=%q\nlauncher=%q\nrepository_revision=%q\n' \
         "$name" "$PKG_VERSION" "$manifest_hash" "$PKG_LAUNCHER_NAME" \
-        "$(git -C "$(_repo_dir)" rev-parse HEAD 2>/dev/null || printf unknown)" \
+        "$(cat "$(_repo_dir)/.carm-revision" 2>/dev/null || printf unknown)" \
         > "$CARM_STATE/installed/$name"
     _note "Installed $name $PKG_VERSION."
     rm -rf "$download_dir"
@@ -314,15 +349,73 @@ _search_packages() {
 }
 _update_repo() {
     _need_root
-    local repo="${1:-$CARM_REPO}" label="${2:-CARM}" branch
-    [[ -d "$repo/.git" ]] || _die "CARM was not installed from a Git checkout"
-    branch="$(git -C "$repo" symbolic-ref --quiet --short HEAD)" || _die "$label checkout has no active branch"
-    [[ -z "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] ||
-        _die "$label checkout has local changes; refusing to overwrite them"
-    GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --prune origin "$branch" || _die "repository fetch failed"
-    git -C "$repo" merge-base --is-ancestor HEAD "origin/$branch" >/dev/null 2>&1 ||
-        _die "update failed; remote is not a fast-forward for $label"
-    git -C "$repo" merge --ff-only "origin/$branch" || _die "update failed; local checkout was not changed"
+    local repo="${1:-$CARM_REPO}" label="${2:-CARM}" branch="${3:-main}"
+    local stage backup_root current_hash expected_hash revision env_stage
+    local had_environment=0
+    [[ -d "$repo" ]] || _die "$label installation is missing: $repo"
+    expected_hash="$(cat "$repo/.carm-tree-hash" 2>/dev/null)" ||
+        _die "$label installation has no snapshot metadata; reinstall CARM to enable updates"
+    current_hash="$(_tree_hash "$repo")"
+    [[ "$current_hash" == "$expected_hash" ]] ||
+        _die "$label files have local changes; refusing to replace them"
+    revision="$(_remote_revision "$branch")"
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || _die "could not determine the latest $label revision"
+    [[ "$revision" != "$(cat "$repo/.carm-revision" 2>/dev/null)" ]] || {
+        _note "$label is already up to date."
+        return 0
+    }
+    stage="$(mktemp -d "$CARM_ROOT/.update.XXXXXX")"
+    backup_root="$(mktemp -d "$CARM_ROOT/.update-backup.XXXXXX")"
+    _download_branch "$branch" "$stage" "$revision" || {
+        rm -rf -- "$stage"
+        rm -rf -- "$backup_root"
+        _die "failed to download or extract the $label snapshot"
+    }
+    if [[ "$branch" == main ]]; then
+        [[ -f "$stage/carm" && -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
+            rm -rf -- "$stage" "$backup_root"
+            _die "downloaded manager snapshot is incomplete"
+        }
+        env_stage="$backup_root/environment.new"
+        mkdir "$env_stage"
+        cp "$stage/environment/environment.sh" "$stage/environment/asound.conf" "$env_stage/"
+        chmod 0644 "$env_stage/"*
+    else
+        [[ -d "$stage/packages" ]] || {
+            rm -rf -- "$stage" "$backup_root"
+            _die "downloaded apps snapshot is incomplete"
+        }
+    fi
+    mv "$repo" "$backup_root/snapshot" || {
+        rm -rf -- "$stage" "$backup_root"
+        _die "could not stage existing $label files"
+    }
+    if [[ "$branch" == main && ( -e "$CARM_ENV_DIR" || -L "$CARM_ENV_DIR" ) ]]; then
+        if ! mv "$CARM_ENV_DIR" "$backup_root/environment"; then
+            mv "$backup_root/snapshot" "$repo"
+            rm -rf -- "$stage" "$backup_root"
+            _die "could not stage the existing CARM environment"
+        fi
+        had_environment=1
+    fi
+    if ! mv "$stage" "$repo"; then
+        mv "$backup_root/snapshot" "$repo"
+        if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
+        rm -rf -- "$stage" "$backup_root"
+        _die "could not activate the new $label snapshot; restored the previous files"
+    fi
+    if [[ "$branch" == main ]]; then
+        chmod 0755 "$repo/carm"
+        mkdir -p "$(dirname -- "$CARM_ENV_DIR")"
+        if ! mv "$env_stage" "$CARM_ENV_DIR"; then
+            rm -rf -- "$repo"
+            mv "$backup_root/snapshot" "$repo"
+            if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
+            rm -rf -- "$backup_root"
+            _die "could not activate the new CARM environment; restored the previous files"
+        fi
+    fi
+    rm -rf -- "$backup_root"
     _note "$label updated."
 }
 _upgrade_packages() {
@@ -354,15 +447,15 @@ _rollback_package() {
 }
 _doctor() {
     printf 'CARM %s\n' "$CARM_VERSION"
-    printf 'Manager repository: %s\n' "$CARM_REPO"
-    printf 'Apps repository:    %s\n' "$CARM_APP_REPO"
-    if [[ -d "$CARM_APP_REPO/packages" ]]; then printf '[ok] application catalog checkout exists\n'; else printf '[missing] application catalog checkout is missing\n'; fi
-    if [[ -d "$CARM_REPO/.git" ]]; then printf '[ok] manager checkout exists\n'; else printf '[missing] manager checkout is missing\n'; fi
+    printf 'Manager snapshot: %s\n' "$CARM_REPO"
+    printf 'Apps snapshot:    %s\n' "$CARM_APP_REPO"
     printf 'Apps:       %s\n' "$CARM_APPS"
     printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
-    for tool in git curl tar; do
+    for tool in curl tar sha256sum; do
         if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
     done
+    if [[ -d "$CARM_APP_REPO/packages" ]]; then printf '[ok] application catalog snapshot exists\n'; else printf '[missing] application catalog snapshot is missing\n'; fi
+    if [[ -f "$CARM_REPO/.carm-revision" ]]; then printf '[ok] manager snapshot revision %s\n' "$(cat "$CARM_REPO/.carm-revision")"; else printf '[missing] manager snapshot revision is missing\n'; fi
     for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
         if [[ -n "${!var:-}" ]]; then printf '[ok] %s=%s\n' "$var" "${!var}"; else printf '[--] %s is unset\n' "$var"; fi
     done
@@ -446,9 +539,9 @@ main() {
         update)
             shift
             if [[ $# -eq 0 ]]; then
-                _update_repo "$CARM_REPO" "CARM"
+                _update_repo "$CARM_REPO" "CARM" main
             elif [[ "$1" == "apps" ]]; then
-                _update_repo "$CARM_APP_REPO" "application catalog"
+                _update_repo "$CARM_APP_REPO" "application catalog" apps
             else
                 _die "usage: carm update [apps]"
             fi

@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_URL="${CARM_REPO_URL:-https://github.com/slinkybuky/carm.git}"
-BRANCH="${CARM_BRANCH:-main}"
-
-BASE="/usr/local/share/carm"
+GITHUB_REPO="${CARM_GITHUB_REPO:-slinkybuky/carm}"
+BASE="${CARM_ROOT:-/usr/local/share/carm}"
 REPO="$BASE/repo"
 APP_REPO="$BASE/app-repo"
-BIN="/usr/local/bin"
-STATE="/var/lib/carm"
-TEMP_ROOT="$BASE/.repo-install"
-TEMP_REPO="$TEMP_ROOT/repo"
-TEMP_APP_REPO="$TEMP_ROOT/app-repo"
+ENV_DIR="$BASE/environment"
+BIN="${CARM_BIN_DIR:-/usr/local/bin}"
+STATE="${CARM_STATE:-/var/lib/carm}"
+TEMP_ROOT=""
+BACKUP_ROOT=""
+HAD_REPO=0
+HAD_APP_REPO=0
+HAD_ENV=0
+INSTALLED_REPO=0
+INSTALLED_APP_REPO=0
+INSTALLED_ENV=0
+ACTIVATING=0
+COMMITTED=0
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     printf 'Run with root privileges:\n'
@@ -19,109 +25,127 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     exit 1
 fi
 
-install_git() {
-    command -v git >/dev/null 2>&1 && return 0
+if [[ ! "$GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    printf 'Invalid GitHub repository: %s\n' "$GITHUB_REPO" >&2
+    exit 1
+fi
 
-    printf 'Git is missing. Installing it...\n'
-
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get update
-        apt-get install -y git
-    elif command -v pacman >/dev/null 2>&1; then
-        pacman -Sy --noconfirm git
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y git
-    elif command -v zypper >/dev/null 2>&1; then
-        zypper --non-interactive install git
-    elif command -v apk >/dev/null 2>&1; then
-        apk add git
-    else
-        printf 'Could not identify a supported package manager to install Git.\n' >&2
+for tool in curl tar sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf '%s is required to install CARM.\n' "$tool" >&2
         exit 1
     fi
+done
+
+get_revision() {
+    local branch="$1" response revision
+    response="$(curl --fail --location --silent --show-error --connect-timeout 5 --max-time 10 \
+        "https://api.github.com/repos/$GITHUB_REPO/commits/$branch")" || return 1
+    revision="$(printf '%s\n' "$response" |
+        sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' |
+        head -n 1)"
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s\n' "$revision"
 }
 
-command -v curl >/dev/null 2>&1 || {
-    printf 'curl is required to bootstrap the installer.\n' >&2
-    exit 1
+download_branch() {
+    local branch="$1" destination="$2" revision="$3" archive
+    archive="$TEMP_ROOT/$branch.tar.gz"
+    printf 'Downloading the %s branch snapshot...\n' "$branch"
+    curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 120 \
+        "https://codeload.github.com/$GITHUB_REPO/tar.gz/$revision" -o "$archive"
+    mkdir -p "$destination"
+    tar -xzf "$archive" --strip-components=1 -C "$destination"
+    printf '%s\n' "$revision" > "$destination/.carm-revision"
+    (
+        cd "$destination"
+        find . -type f ! -name .carm-revision ! -name .carm-tree-hash -print0 |
+            sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+    ) > "$destination/.carm-tree-hash"
 }
-
-install_git
-
-mkdir -p "$BASE" "$BIN" "$STATE" "$BASE/apps" "$BASE/environment"
 
 cleanup() {
-    rm -rf "$TEMP_ROOT"
+    local status=$?
+    if (( ! COMMITTED && ACTIVATING )); then
+        if [[ -n "$BACKUP_ROOT" && -d "$BACKUP_ROOT" ]]; then
+            if (( HAD_REPO )) && [[ -e "$BACKUP_ROOT/repo" || -L "$BACKUP_ROOT/repo" ]]; then
+                rm -rf "$REPO"
+                mv "$BACKUP_ROOT/repo" "$REPO"
+            elif (( ! HAD_REPO && INSTALLED_REPO )); then
+                rm -rf "$REPO"
+            fi
+            if (( HAD_APP_REPO )) && [[ -e "$BACKUP_ROOT/app-repo" || -L "$BACKUP_ROOT/app-repo" ]]; then
+                rm -rf "$APP_REPO"
+                mv "$BACKUP_ROOT/app-repo" "$APP_REPO"
+            elif (( ! HAD_APP_REPO && INSTALLED_APP_REPO )); then
+                rm -rf "$APP_REPO"
+            fi
+            if (( HAD_ENV )) && [[ -e "$BACKUP_ROOT/environment" || -L "$BACKUP_ROOT/environment" ]]; then
+                rm -rf "$ENV_DIR"
+                mv "$BACKUP_ROOT/environment" "$ENV_DIR"
+            elif (( ! HAD_ENV && INSTALLED_ENV )); then
+                rm -rf "$ENV_DIR"
+            fi
+        fi
+    fi
+    [[ -n "$TEMP_ROOT" ]] && rm -rf "$TEMP_ROOT"
+    if (( COMMITTED )) && [[ -n "$BACKUP_ROOT" ]]; then rm -rf "$BACKUP_ROOT"; fi
+    if (( ! COMMITTED && ! ACTIVATING )) && [[ -n "$BACKUP_ROOT" ]]; then rm -rf "$BACKUP_ROOT"; fi
+    exit "$status"
 }
 trap cleanup EXIT
 
-printf 'Downloading CARM from GitHub...\n'
+mkdir -p "$BASE" "$BIN" "$STATE" "$BASE/apps"
+TEMP_ROOT="$(mktemp -d "$BASE/.repo-install.XXXXXX")"
+BACKUP_ROOT="$(mktemp -d "$BASE/.repo-backup.XXXXXX")"
 
-rm -rf "$TEMP_ROOT"
-mkdir -p "$TEMP_ROOT"
+printf 'Checking GitHub branch revisions...\n'
+MAIN_REVISION="$(get_revision main)" || {
+    printf 'Could not retrieve the main branch revision from GitHub.\n' >&2
+    exit 1
+}
+APPS_REVISION="$(get_revision apps)" || {
+    printf 'Could not retrieve the apps branch revision from GitHub.\n' >&2
+    exit 1
+}
 
-git clone \
-    --depth 1 \
-    --branch "$BRANCH" \
-    "$REPO_URL" \
-    "$TEMP_REPO"
+download_branch main "$TEMP_ROOT/repo" "$MAIN_REVISION"
+download_branch apps "$TEMP_ROOT/app-repo" "$APPS_REVISION"
 
-if [[ ! -f "$TEMP_REPO/carm" || ! -f "$TEMP_REPO/environment/environment.sh" ]]; then
-    printf 'The downloaded repository is missing required CARM files.\n' >&2
+if [[ ! -f "$TEMP_ROOT/repo/carm" || ! -f "$TEMP_ROOT/repo/environment/environment.sh" ||
+      ! -f "$TEMP_ROOT/repo/environment/asound.conf" || ! -d "$TEMP_ROOT/app-repo/packages" ]]; then
+    printf 'The downloaded branch snapshots are missing required CARM files.\n' >&2
     exit 1
 fi
 
-printf 'Downloading the application catalog from GitHub...\n'
-git clone \
-    --depth 1 \
-    --branch apps \
-    "$REPO_URL" \
-    "$TEMP_APP_REPO"
+chmod 0755 "$TEMP_ROOT/repo/carm"
+mkdir -p "$TEMP_ROOT/environment"
+cp "$TEMP_ROOT/repo/environment/environment.sh" "$TEMP_ROOT/environment/environment.sh"
+cp "$TEMP_ROOT/repo/environment/asound.conf" "$TEMP_ROOT/environment/asound.conf"
+chmod 0644 "$TEMP_ROOT/environment/"*
 
-if [[ ! -d "$TEMP_APP_REPO/packages" ]]; then
-    printf 'The downloaded apps branch is missing the packages directory.\n' >&2
-    exit 1
-fi
-
-chmod 0755 "$TEMP_REPO/carm"
-
-BACKUP_ROOT="$BASE/.repo-backup"
-rm -rf "$BACKUP_ROOT"
-mkdir -p "$BACKUP_ROOT"
-
-if [[ -d "$REPO" ]]; then
-    mv "$REPO" "$BACKUP_ROOT/repo" || exit 1
-fi
-if ! mv "$TEMP_REPO" "$REPO"; then
-    [[ -d "$BACKUP_ROOT/repo" ]] && mv "$BACKUP_ROOT/repo" "$REPO"
-    exit 1
-fi
-
-if [[ -d "$APP_REPO" ]]; then
-    mv "$APP_REPO" "$BACKUP_ROOT/app-repo" || {
-        rm -rf "$REPO"
-        mv "$BACKUP_ROOT/repo" "$REPO" 2>/dev/null || true
+if [[ -e "$BIN/carm" || -L "$BIN/carm" ]]; then
+    if [[ ! -L "$BIN/carm" || "$(readlink "$BIN/carm")" != "$REPO/carm" ]]; then
+        printf 'Refusing to overwrite an existing command: %s/carm\n' "$BIN" >&2
         exit 1
-    }
-fi
-if ! mv "$TEMP_APP_REPO" "$APP_REPO"; then
-    [[ -d "$BACKUP_ROOT/app-repo" ]] && mv "$BACKUP_ROOT/app-repo" "$APP_REPO"
-    rm -rf "$REPO"
-    [[ -d "$BACKUP_ROOT/repo" ]] && mv "$BACKUP_ROOT/repo" "$REPO"
-    exit 1
+    fi
 fi
 
+ACTIVATING=1
+if [[ -e "$REPO" || -L "$REPO" ]]; then mv "$REPO" "$BACKUP_ROOT/repo"; HAD_REPO=1; fi
+if [[ -e "$APP_REPO" || -L "$APP_REPO" ]]; then mv "$APP_REPO" "$BACKUP_ROOT/app-repo"; HAD_APP_REPO=1; fi
+if [[ -e "$ENV_DIR" || -L "$ENV_DIR" ]]; then mv "$ENV_DIR" "$BACKUP_ROOT/environment"; HAD_ENV=1; fi
+
+mv "$TEMP_ROOT/repo" "$REPO"
+INSTALLED_REPO=1
+mv "$TEMP_ROOT/app-repo" "$APP_REPO"
+INSTALLED_APP_REPO=1
+mv "$TEMP_ROOT/environment" "$ENV_DIR"
+INSTALLED_ENV=1
 ln -sfn "$REPO/carm" "$BIN/carm"
-
-cp "$REPO/environment/environment.sh" "$BASE/environment/environment.sh"
-cp "$REPO/environment/asound.conf" "$BASE/environment/asound.conf"
-
-chmod 0644 \
-    "$BASE/environment/environment.sh" \
-    "$BASE/environment/asound.conf"
-
-rm -rf "$BACKUP_ROOT"
+COMMITTED=1
 
 printf '\nCARM installed successfully.\n'
 printf 'Run: carm doctor\n'
-printf 'Repository: %s\n' "$REPO"
+printf 'Manager snapshot: %s\n' "$REPO"
+printf 'Apps snapshot:    %s\n' "$APP_REPO"

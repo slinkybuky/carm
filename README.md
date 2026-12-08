@@ -2,7 +2,7 @@
 
 **ChromeOS Application & Repository Manager**
 
-CARM is a Bash-based application manager for Modmium/ChromeOS Linux environments. The manager and package recipes live in one Git repository.
+CARM is a Bash-based application manager for ChromeOS Linux environments. The manager and package recipes live on separate branches of one GitHub repository.
 
 ## Install
 
@@ -14,21 +14,19 @@ curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/install.sh | s
 
 The installer automatically:
 
-- Downloads the latest CARM repository from GitHub.
-- Downloads the independent `apps` application catalog branch.
-- Installs Git if it is missing.
+- Downloads snapshots of the `main` and `apps` branches from GitHub using curl.
 - Installs CARM under `/usr/local/share/carm/repo`.
 - Creates the `/usr/local/bin/carm` command.
 - Installs the shared environment and ALSA configuration files.
 - Preserves existing application data and state when reinstalling.
 
-CARM uses two independent checkouts of this repository:
+CARM keeps two independent branch snapshots:
 
-- `/usr/local/share/carm/repo` tracks the `main` branch.
-- `/usr/local/share/carm/app-repo` tracks the `apps` branch.
+- `/usr/local/share/carm/repo` contains the `main` branch.
+- `/usr/local/share/carm/app-repo` contains the `apps` branch.
 
 Installed applications remain under `/usr/local/share/carm/apps`, independent
-of both repository checkouts.
+of both branch snapshots. Git is not required.
 
 After installation, run:
 
@@ -65,10 +63,13 @@ Package recipes are executable Bash code and must be treated as trusted code. On
 
 ## Updates
 
-Interactive invocations silently attempt a short `git fetch`. If the configured upstream branch has a fast-forward update, CARM asks whether to update. Network errors, timeouts, non-fast-forward changes, and non-interactive invocations are silent.
+Interactive invocations check GitHub for newer branch revisions at most once
+every 15 minutes. If an update is available, CARM asks before downloading and
+activating it. Network errors, timeouts, and non-interactive invocations are
+silent. Updates are refused if local files in a managed snapshot have changed.
 
-`carm update` updates the CARM `main` checkout. `carm update apps` updates the
-independent application catalog `apps` checkout.
+`carm update` updates the CARM `main` snapshot. `carm update apps` updates the
+independent application catalog `apps` snapshot.
 
 ## Important initial limitations
 

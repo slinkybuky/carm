@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CARM_VERSION="0.1.0"
+CARM_REPO_URL="${CARM_REPO_URL:-https://github.com/slinkybuky/carm.git}"
+CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
+CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
+CARM_APPS="${CARM_APPS:-$CARM_ROOT/apps}"
+CARM_STATE="${CARM_STATE:-/var/lib/carm}"
+CARM_BIN_DIR="${CARM_BIN_DIR:-/usr/local/bin}"
+CARM_ENV_DIR="${CARM_ENV_DIR:-$CARM_ROOT/environment}"
+CARM_LOCK="${CARM_LOCK:-$CARM_STATE/update.lock}"
+CARM_NO_AUTO_UPDATE="${CARM_NO_AUTO_UPDATE:-0}"
+
+_die() { printf 'carm: %s\n' "$*" >&2; exit 1; }
+_note() { printf '%s\n' "$*"; }
+_warn() { printf 'carm: %s\n' "$*" >&2; }
+_have() { command -v "$1" >/dev/null 2>&1; }
+_need_root() {
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || _die "this operation needs root; rerun with sudo"
+}
+_repo_dir() {
+    if [[ -d "$CARM_REPO/packages" ]]; then
+        printf '%s\n' "$CARM_REPO"
+    else
+        local source
+        source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+        [[ -d "$source/packages" ]] || _die "cannot locate CARM repository"
+        printf '%s\n' "$source"
+    fi
+}
+_load_package() {
+    local name="$1" manifest
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
+    manifest="$(_repo_dir)/packages/$name/package.sh"
+    [[ -f "$manifest" ]] || _die "package not found: $name"
+    unset PKG_NAME PKG_VERSION PKG_DESCRIPTION PKG_URL PKG_FILENAME PKG_SHA256
+    unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
+    unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
+    unset PKG_ARGS PKG_UPDATE_STRATEGY PKG_CATEGORY PKG_MIME_TYPES PKG_LAUNCHER_NAME
+    # Package recipes are executable code from the configured, trusted repository.
+    # shellcheck source=/dev/null
+    PACKAGE_DIR="$(dirname -- "$manifest")"
+    source "$manifest"
+    [[ "${PKG_NAME:-}" == "$name" ]] || _die "manifest name mismatch: $manifest"
+    [[ -n "${PKG_VERSION:-}" ]] || _die "$name: PKG_VERSION is required"
+    [[ -n "${PKG_URL:-}" ]] || _die "$name: PKG_URL is required"
+    [[ -n "${PKG_FILENAME:-}" ]] || _die "$name: PKG_FILENAME is required"
+    [[ -n "${PKG_EXECUTABLE:-}" ]] || _die "$name: PKG_EXECUTABLE is required"
+    [[ "${PKG_TYPE:-}" == "appimage" || "${PKG_TYPE:-}" == "archive" || "${PKG_TYPE:-}" == "file" ]] ||
+        _die "$name: PKG_TYPE must be appimage, archive, or file"
+    declare -p PKG_INSTALL_COMMANDS >/dev/null 2>&1 || PKG_INSTALL_COMMANDS=()
+    declare -p PKG_PATCH_COMMANDS >/dev/null 2>&1 || PKG_PATCH_COMMANDS=()
+    declare -p PKG_UNINSTALL_COMMANDS >/dev/null 2>&1 || PKG_UNINSTALL_COMMANDS=()
+    declare -p PKG_ENV >/dev/null 2>&1 || PKG_ENV=()
+    declare -p PKG_ARGS >/dev/null 2>&1 || PKG_ARGS=()
+    PKG_TERMINAL="${PKG_TERMINAL:-false}"
+    PKG_LAUNCHER_NAME="${PKG_LAUNCHER_NAME:-$PKG_NAME}"
+    PKG_UPDATE_STRATEGY="${PKG_UPDATE_STRATEGY:-manifest}"
+}
+_run_commands() {
+    local command
+    local -a commands=("$@")
+    for command in "${commands[@]}"; do
+        APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+        DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
+        PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
+        bash -Eeuo pipefail -c "$command" ||
+            _die "$PKG_NAME: package command failed: $command"
+    done
+}
+_hash_file() {
+    if _have sha256sum; then sha256sum "$1" | awk '{print $1}'
+    elif _have shasum; then shasum -a 256 "$1" | awk '{print $1}'
+    else _die "sha256sum or shasum is required"
+    fi
+}
+_safe_desktop_value() {
+    printf '%s' "$1" | tr -d '\r\n'
+}
+_target_home() {
+    local user="${SUDO_USER:-}"
+    if [[ -n "$user" ]] && _have getent; then
+        getent passwd "$user" | awk -F: '{print $6}'
+    else
+        printf '%s\n' "${HOME:-/root}"
+    fi
+}
+_install_launcher() {
+    local package="$1" launcher="$2" target="$CARM_BIN_DIR/$2"
+    _need_root
+    mkdir -p "$CARM_BIN_DIR"
+    if [[ -e "$target" || -L "$target" ]] && ! grep -q '^# CARM managed launcher$' "$target" 2>/dev/null; then
+        _die "refusing to overwrite existing command: $target"
+    fi
+    cat > "$target" <<EOF
+#!/usr/bin/env bash
+# CARM managed launcher
+exec "$CARM_BIN_DIR/carm" launch --detached "$package" "\$@"
+EOF
+    chmod 0755 "$target"
+}
+_write_desktop_entry() {
+    local name="$1" app_dir="$2" target_home desktop_dir
+    target_home="$(_target_home)"
+    desktop_dir="$target_home/.local/share/applications"
+    local desktop_name icon terminal
+    desktop_name="$(_safe_desktop_value "${PKG_DESKTOP_NAME:-$name}")"
+    icon="${PKG_ICON:-}"
+    terminal="${PKG_TERMINAL:-false}"
+    mkdir -p "$desktop_dir"
+    {
+        printf '[Desktop Entry]\n'
+        printf 'Type=Application\n'
+        printf 'Name=%s\n' "$desktop_name"
+        printf 'Exec=%s/carm launch --detached %s %%U\n' "$CARM_BIN_DIR" "$name"
+        printf 'Terminal=%s\n' "$terminal"
+        printf 'Categories=%s;\n' "${PKG_CATEGORY:-Utility}"
+        if [[ -n "$icon" && -f "$app_dir/$icon" ]]; then
+            printf 'Icon=%s\n' "$app_dir/$icon"
+        fi
+    } > "$desktop_dir/carm-$name.desktop"
+    if [[ -n "${SUDO_USER:-}" ]] && _have chown; then
+        chown "$SUDO_USER" "$desktop_dir/carm-$name.desktop" 2>/dev/null || true
+    fi
+}
+_auto_update_check() {
+    [[ "$CARM_NO_AUTO_UPDATE" == "1" ]] && return 0
+    [[ -d "$CARM_REPO/.git" ]] || return 0
+    _have git || return 0
+    local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/carm"
+    mkdir -p "$cache_dir" 2>/dev/null || return 0
+    if ! mkdir "$cache_dir/update-check.lock" 2>/dev/null; then return 0; fi
+    (
+        trap 'rmdir "$cache_dir/update-check.lock" 2>/dev/null || true' EXIT
+        local branch local_head remote_head answer
+        branch="$(git -C "$CARM_REPO" symbolic-ref --quiet --short HEAD 2>/dev/null)" || exit 0
+        [[ -n "$branch" ]] || exit 0
+        local_head="$(git -C "$CARM_REPO" rev-parse HEAD 2>/dev/null)" || exit 0
+        remote_head="$(GIT_TERMINAL_PROMPT=0 timeout 5 git -C "$CARM_REPO" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null | awk 'NR==1 {print $1}')" || exit 0
+        [[ -n "$remote_head" && "$local_head" != "$remote_head" ]] || exit 0
+        [[ -t 0 && -t 1 ]] || exit 0
+        printf '\nCARM update available.\n'
+        read -r -p "Update CARM and package definitions now? [Y/n] " answer || exit 0
+        case "${answer,,}" in n|no) exit 0 ;; esac
+        if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+            if git -C "$CARM_REPO" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+               git -C "$CARM_REPO" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+                printf 'CARM updated. Continuing...\n\n'
+            fi
+        elif _have sudo; then
+            if sudo git -C "$CARM_REPO" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 &&
+               sudo git -C "$CARM_REPO" merge --ff-only --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+                printf 'CARM updated. Continuing...\n\n'
+            fi
+        fi
+    ) || true
+}
+
+_install_package() {
+    local name="$1" stage download_dir final_dir old_link manifest_hash package_dir
+    local base="$CARM_APPS/$1"
+    _need_root
+    _load_package "$name"
+    mkdir -p "$base/versions" "$CARM_STATE/tmp"
+    package_dir="$(_repo_dir)/packages/$name"
+    PACKAGE_DIR="$package_dir"
+    manifest_hash="$(find "$package_dir" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+    final_dir="$base/versions/${PKG_VERSION}-r${manifest_hash:0:10}"
+    if [[ -d "$final_dir" ]]; then
+        ln -sfn "versions/$(basename -- "$final_dir")" "$base/current.new"
+        mv -Tf "$base/current.new" "$base/current"
+        _install_launcher "$name" "$PKG_LAUNCHER_NAME"
+        _write_desktop_entry "$name" "$final_dir"
+        _note "$name $PKG_VERSION is already downloaded; activated it."
+        return 0
+    fi
+    stage="$(mktemp -d "$base/versions/.staging.XXXXXX")"
+    download_dir="$(mktemp -d "$CARM_STATE/tmp/download.XXXXXX")"
+    APP_DIR="$stage"
+    DOWNLOAD_FILE="$download_dir/$PKG_FILENAME"
+    export PACKAGE_DIR
+    cleanup_install() { rm -rf -- "${stage:-}" "${download_dir:-}"; }
+    trap cleanup_install EXIT
+    _note "Downloading $PKG_NAME $PKG_VERSION..."
+    _have curl || _die "curl is required"
+    curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+        "$PKG_URL" -o "$DOWNLOAD_FILE" || _die "$name: download failed"
+    if [[ -n "${PKG_SHA256:-}" ]]; then
+        local actual
+        actual="$(_hash_file "$DOWNLOAD_FILE")"
+        [[ "$actual" == "$PKG_SHA256" ]] || _die "$name: SHA-256 verification failed"
+    else
+        _warn "$name: package has no SHA-256 checksum; download integrity is not verified"
+    fi
+    case "$PKG_TYPE" in
+        appimage|file) cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
+        archive)
+            case "$PKG_FILENAME" in
+                *.tar.gz|*.tgz) tar -xzf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.xz|*.txz) tar -xJf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.bz2|*.tbz2) tar -xjf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.zst|*.tzst) tar --zstd -xf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.zip) _have unzip || _die "unzip is required"; unzip -q "$DOWNLOAD_FILE" -d "$stage" ;;
+                *) _die "$name: unsupported archive extension: $PKG_FILENAME" ;;
+            esac
+            ;;
+    esac
+    _run_commands "${PKG_INSTALL_COMMANDS[@]}"
+    _run_commands "${PKG_PATCH_COMMANDS[@]}"
+    if [[ -n "${PKG_ICON:-}" && -f "$package_dir/$PKG_ICON" ]]; then
+        mkdir -p "$stage/$(dirname -- "$PKG_ICON")"
+        cp -a "$package_dir/$PKG_ICON" "$stage/$PKG_ICON"
+    fi
+    [[ -e "$stage/$PKG_EXECUTABLE" ]] || _die "$name: executable not found after installation: $PKG_EXECUTABLE"
+    chmod +x "$stage/$PKG_EXECUTABLE" 2>/dev/null || true
+    mv "$stage" "$final_dir"
+    stage=""
+    old_link="$base/current"
+    ln -sfn "versions/$(basename -- "$final_dir")" "$base/current.new"
+    mv -Tf "$base/current.new" "$old_link"
+    _install_launcher "$name" "$PKG_LAUNCHER_NAME"
+    _write_desktop_entry "$name" "$final_dir"
+    mkdir -p "$CARM_STATE/installed"
+    printf 'name=%q\nversion=%q\nmanifest_revision=%q\nlauncher=%q\nrepository_revision=%q\n' \
+        "$name" "$PKG_VERSION" "$manifest_hash" "$PKG_LAUNCHER_NAME" \
+        "$(git -C "$(_repo_dir)" rev-parse HEAD 2>/dev/null || printf unknown)" \
+        > "$CARM_STATE/installed/$name"
+    _note "Installed $name $PKG_VERSION."
+    rm -rf "$download_dir"
+    trap - EXIT
+}
+_remove_package() {
+    local name="$1" base="$CARM_APPS/$1" current launcher target_home
+    _need_root
+    [[ -d "$base" ]] || _die "application is not installed: $name"
+    _load_package "$name"
+    current="$(readlink -f "$base/current" 2>/dev/null || true)"
+    if [[ -n "$current" && -d "$current" ]]; then
+        APP_DIR="$current" DOWNLOAD_FILE=""
+        _run_commands "${PKG_UNINSTALL_COMMANDS[@]}"
+    fi
+    launcher="${PKG_LAUNCHER_NAME:-$name}"
+    target_home="$(_target_home)"
+    rm -rf -- "$base"
+    if [[ -f "$CARM_BIN_DIR/$launcher" ]] && grep -q '^# CARM managed launcher$' "$CARM_BIN_DIR/$launcher" 2>/dev/null; then
+        rm -f -- "$CARM_BIN_DIR/$launcher"
+    fi
+    rm -f -- "$target_home/.local/share/applications/carm-$name.desktop"
+    rm -f -- "$CARM_STATE/installed/$name"
+    _note "Removed $name."
+}
+_launch_package() {
+    local mode="$1" name="$2"; shift 2
+    local base="$CARM_APPS/$name" current executable arg
+    [[ -L "$base/current" || -d "$base/current" ]] || _die "application is not installed: $name"
+    _load_package "$name"
+    current="$(readlink -f "$base/current")"
+    executable="$current/$PKG_EXECUTABLE"
+    [[ -x "$executable" ]] || _die "$name: executable is missing or not executable"
+    # CARM's managed environment is loaded first; valid ChromeOS session values win.
+    for entry in "${PKG_ENV[@]}"; do
+        export "$entry"
+    done
+    if [[ -f "$CARM_ENV_DIR/environment.sh" ]]; then
+        # shellcheck source=/dev/null
+        source "$CARM_ENV_DIR/environment.sh"
+    fi
+    local -a args=("${PKG_ARGS[@]}" "$@")
+    if [[ "$mode" == "--detached" ]]; then
+        nohup "$executable" "${args[@]}" >/dev/null 2>&1 </dev/null &
+    else
+        exec "$executable" "${args[@]}"
+    fi
+}
+_list_packages() {
+    local name current version
+    printf 'Installed applications:\n'
+    [[ -d "$CARM_APPS" ]] || return 0
+    shopt -s nullglob
+    for current in "$CARM_APPS"/*/current; do
+        name="$(basename "$(dirname "$current")")"
+        version="$(basename "$(readlink -f "$current")")"
+        printf '  %-24s %s\n' "$name" "$version"
+    done
+}
+_search_packages() {
+    local query="${1:-}" dir name description
+    for dir in "$(_repo_dir)"/packages/*; do
+        [[ -f "$dir/package.sh" ]] || continue
+        name="$(basename "$dir")"
+        description="$(grep -m1 '^PKG_DESCRIPTION=' "$dir/package.sh" | cut -d= -f2- | tr -d "\"'")"
+        if [[ -z "$query" || "$name $description" == *"$query"* ]]; then
+            printf '%-24s %s\n' "$name" "$description"
+        fi
+    done
+}
+_update_repo() {
+    _need_root
+    local repo branch
+    repo="$(_repo_dir)"
+    [[ -d "$repo/.git" ]] || _die "CARM was not installed from a Git checkout"
+    branch="$(git -C "$repo" branch --show-current)"
+    GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --prune origin "$branch" || _die "repository fetch failed"
+    git -C "$repo" merge --ff-only "origin/$branch" || _die "update failed; local checkout was not changed"
+    _note "CARM repository updated."
+}
+_upgrade_packages() {
+    local name
+    if [[ $# -gt 0 ]]; then
+        _install_package "$1"
+        return
+    fi
+    [[ -d "$CARM_APPS" ]] || { _note "No applications installed."; return; }
+    shopt -s nullglob
+    for name in "$CARM_APPS"/*; do
+        [[ -L "$name/current" ]] || continue
+        _install_package "$(basename "$name")"
+    done
+}
+_rollback_package() {
+    local name="$1" base="$CARM_APPS/$1" current previous
+    _need_root
+    [[ -d "$base/versions" ]] || _die "application is not installed: $name"
+    current="$(readlink -f "$base/current")"
+    previous="$(find "$base/versions" -mindepth 1 -maxdepth 1 -type d ! -name "$(basename "$current")" -printf '%T@ %p\n' | sort -rn | awk 'NR==1 {$1=""; sub(/^ /,""); print}')"
+    [[ -n "$previous" ]] || _die "no previous version available for $name"
+    ln -sfn "versions/$(basename "$previous")" "$base/current.new"
+    mv -Tf "$base/current.new" "$base/current"
+    _note "Rolled back $name to $(basename "$previous")."
+}
+_doctor() {
+    printf 'CARM %s\n' "$CARM_VERSION"
+    printf 'Repository: %s\n' "$(_repo_dir)"
+    printf 'Apps:       %s\n' "$CARM_APPS"
+    printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
+    for tool in git curl tar; do
+        if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
+    done
+    for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+        if [[ -n "${!var:-}" ]]; then printf '[ok] %s=%s\n' "$var" "${!var}"; else printf '[--] %s is unset\n' "$var"; fi
+    done
+    if [[ -f "$CARM_ENV_DIR/asound.conf" ]]; then printf '[ok] CARM ALSA configuration exists\n'; else printf '[--] CARM ALSA configuration not installed\n'; fi
+}
+_self_uninstall() {
+    _need_root
+    printf 'This will remove CARM itself. Installed applications will be left untouched.\n'
+    read -r -p "Uninstall CARM? [y/N] " answer
+    [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]] || { _note "Cancelled."; return; }
+    local launcher target_home
+    target_home="$(_target_home)"
+    for launcher in "$CARM_BIN_DIR"/*; do
+        [[ -f "$launcher" ]] || continue
+        if grep -q '^# CARM managed launcher$' "$launcher" 2>/dev/null; then
+            rm -f -- "$launcher"
+        fi
+    done
+    rm -f "$target_home"/.local/share/applications/carm-*.desktop
+    rm -f "$CARM_BIN_DIR/carm"
+    rm -rf "$CARM_REPO" "$CARM_ENV_DIR"
+    _note "CARM removed. Application data remains installed, but CARM-managed launchers were removed."
+}
+_usage() {
+    cat <<'EOF'
+CARM — ChromeOS Application & Repository Manager
+
+Usage:
+  carm                         Show help
+  carm <application> [args...] Launch an application in the terminal
+  carm install [package]       Install a package (no name: show available packages)
+  carm uninstall [package]     Remove a package; no name: uninstall CARM itself
+  carm run <package> [args...] Run an application in the terminal
+  carm list                    List installed applications
+  carm search [query]          Search available packages
+  carm info <package>          Show package information
+  carm update                  Update the CARM repository
+  carm upgrade [package]       Upgrade installed applications
+  carm rollback <package>      Restore the previous installed version
+  carm doctor                  Diagnose the environment
+
+Normal application launchers (e.g. firefox) run detached.
+EOF
+}
+main() {
+    local command="${1:-help}"
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        case "$command" in
+            update|upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@" ;;
+            install|uninstall|remove)
+                if [[ "$command" != "install" || $# -ge 2 ]]; then
+                    _have sudo || _die "sudo is required for this operation"
+                    exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@"
+                fi
+                ;;
+        esac
+    fi
+    if [[ "$command" != "update" ]]; then
+        _auto_update_check
+    fi
+    case "$command" in
+        help|-h|--help) _usage ;;
+        --version|-V) printf 'CARM %s\n' "$CARM_VERSION" ;;
+        install)
+            if [[ $# -lt 2 ]]; then _search_packages; else _install_package "$2"; fi
+            ;;
+        uninstall|remove)
+            if [[ $# -lt 2 ]]; then _self_uninstall; else _remove_package "$2"; fi
+            ;;
+        list|ls) _list_packages ;;
+        search) shift; _search_packages "${1:-}" ;;
+        info)
+            [[ $# -ge 2 ]] || _die "usage: carm info <package>"
+            _load_package "$2"
+            printf '%s — %s\nVersion: %s\nDownload: %s\nType: %s\n' \
+                "$PKG_NAME" "${PKG_DESCRIPTION:-}" "$PKG_VERSION" "$PKG_URL" "$PKG_TYPE"
+            ;;
+        update) _update_repo ;;
+        upgrade) shift; _upgrade_packages "$@" ;;
+        rollback)
+            [[ $# -ge 2 ]] || _die "usage: carm rollback <package>"
+            _rollback_package "$2"
+            ;;
+        doctor) _doctor ;;
+        run)
+            [[ $# -ge 2 ]] || _die "usage: carm run <package> [arguments...]"
+            shift; _launch_package "" "$@"
+            ;;
+        launch)
+            [[ $# -ge 3 ]] || _die "internal usage: carm launch --detached <package>"
+            mode="$2"; name="$3"; shift 3; _launch_package "$mode" "$name" "$@"
+            ;;
+        *)
+            if [[ -d "$CARM_APPS/$command/current" ]]; then
+                shift
+                _launch_package "" "$command" "$@"
+            else
+                _die "unknown command or uninstalled application: $command"
+            fi
+            ;;
+    esac
+}
+main "$@"

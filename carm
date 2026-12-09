@@ -986,7 +986,7 @@ _manage_repositories() {
 }
 _update_repo() {
     local repo="${1:-$CARM_ROOT}" label="${2:-CARM}"
-    local stage current_hash expected_hash revision
+    local stage current_hash expected_hash revision manager_tmp
     [[ -d "$repo" ]] || _die "$label installation is missing: $repo"
     if [[ -d "$repo/.git" ]]; then
         _have git || _die "git is required to update this checkout"
@@ -1019,9 +1019,26 @@ _update_repo() {
         rm -rf -- "$stage"
         _die "downloaded CARM files are incomplete"
     }
+    manager_tmp="$(mktemp "$repo/.carm.update.XXXXXX")" || {
+        rm -rf -- "$stage"
+        _die "could not stage the updated CARM manager"
+    }
+    cp -a "$stage/carm" "$manager_tmp" || {
+        rm -f -- "$manager_tmp"
+        rm -rf -- "$stage"
+        _die "could not stage the updated CARM manager"
+    }
+    chmod 0755 "$manager_tmp"
+    rm -f -- "$stage/carm"
     cp -a "$stage/." "$repo/" || {
+        rm -f -- "$manager_tmp"
         rm -rf -- "$stage"
         _die "could not copy the updated $label files into place"
+    }
+    mv -f -- "$manager_tmp" "$repo/carm" || {
+        rm -f -- "$manager_tmp"
+        rm -rf -- "$stage"
+        _die "could not activate the updated CARM manager"
     }
     chmod 0755 "$repo/carm" "$repo/carm-installer.sh" "$repo/carm-uninstaller.sh"
     rm -f -- "$repo/carm-cpkg.py"

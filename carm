@@ -1023,12 +1023,16 @@ _update_repo() {
         rm -rf -- "$stage"
         _die "could not stage the updated CARM manager"
     }
-    cp -a "$stage/carm" "$manager_tmp" || {
+    install -m 0755 -- "$stage/carm" "$manager_tmp" || {
         rm -f -- "$manager_tmp"
         rm -rf -- "$stage"
         _die "could not stage the updated CARM manager"
     }
-    chmod 0755 "$manager_tmp"
+    [[ -x "$manager_tmp" ]] || {
+        rm -f -- "$manager_tmp"
+        rm -rf -- "$stage"
+        _die "staged CARM manager is not executable"
+    }
     rm -f -- "$stage/carm"
     cp -a "$stage/." "$repo/" || {
         rm -f -- "$manager_tmp"
@@ -1040,7 +1044,7 @@ _update_repo() {
         rm -rf -- "$stage"
         _die "could not activate the updated CARM manager"
     }
-    chmod 0755 "$repo/carm" "$repo/carm-installer.sh" "$repo/carm-uninstaller.sh"
+    chmod 0755 "$repo" "$repo/carm" "$repo/carm-installer.sh" "$repo/carm-uninstaller.sh"
     rm -f -- "$repo/carm-cpkg.py"
     rm -rf -- "$repo/catalog" "$repo/repo" "$repo/app-repo" "$repo/packages" "$repo/tools"
     rm -rf -- "$stage"

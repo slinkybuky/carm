@@ -28,8 +28,10 @@ After installation, run:
 carm doctor
 ```
 
-CARM requires Bash, `curl`, `tar`, `sha256sum`, and Python 3 to manage JSON
-package files. Debian dependencies are retrieved directly; APT is not used.
+CARM requires Bash, `curl`, `tar`, and `sha256sum`. The installer downloads a
+pinned jq 1.8.2 binary for the system architecture and verifies its SHA-256;
+it is stored in CARM's managed tools directory and removed by the uninstaller.
+Debian dependencies are retrieved directly; APT is not used.
 
 ## Commands
 

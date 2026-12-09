@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 
 CARM_VERSION="0.1.0"
+CARM_JQ_VERSION="1.8.2"
 CARM_GITHUB_REPO="${CARM_GITHUB_REPO:-slinkybuky/carm}"
 CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
 CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
@@ -21,8 +22,159 @@ _note() { printf '%s\n' "$*"; }
 _detail() { if [[ "$CARM_VERBOSE" == 1 ]]; then printf '%s\n' "$*"; fi; }
 _warn() { printf 'carm: %s\n' "$*" >&2; }
 _have() { command -v "$1" >/dev/null 2>&1; }
+_jq_bin() {
+    if [[ -x "$CARM_ROOT/tools/jq-$CARM_JQ_VERSION" ]]; then
+        printf '%s\n' "$CARM_ROOT/tools/jq-$CARM_JQ_VERSION"
+    elif _have jq; then
+        command -v jq
+    else
+        _bootstrap_jq
+    fi
+}
+_bootstrap_jq() {
+    local asset checksum binary actual target
+    case "$(uname -m)" in
+        x86_64) asset=jq-linux-amd64; checksum=b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f ;;
+        aarch64|arm64) asset=jq-linux-arm64; checksum=8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309 ;;
+        armv7l|armv8l) asset=jq-linux-armhf; checksum=78458244fb546469b4042e9e07cf78714ef6848895eb9515df76b4eb0b1dc992 ;;
+        i386|i486|i586|i686) asset=jq-linux-i386; checksum=ba996e8ce436973e2f39e2639405a37e8c81ba8c722b71c83996278ad0af16dd ;;
+        ppc64le) asset=jq-linux-ppc64el; checksum=0dba61281e525ced2111bc00c8bd8078100e8822c33bfb35feee95314bbeeea2 ;;
+        riscv64) asset=jq-linux-riscv64; checksum=a96e5a78a7b2c5a0575bc2a10dda4b20d84efd8c02c8806539ee5f5e57603e8d ;;
+        s390x) asset=jq-linux-s390x; checksum=42b3306c786e3352e3097b8aa03ca0e5631bdc7a6bf133bb8ddd9e4b148d20c8 ;;
+        *) _die "no verified jq binary is available for architecture: $(uname -m)" ;;
+    esac
+    _have curl || _die "curl is required to download jq"
+    _have sha256sum || _die "sha256sum is required to verify jq"
+    mkdir -p "$CARM_ROOT/tools" ||
+        _die "could not create CARM tools directory; rerun the CARM installer with sudo"
+    [[ -w "$CARM_ROOT/tools" ]] ||
+        _die "CARM tools directory is not writable; rerun the CARM installer with sudo"
+    target="$CARM_ROOT/tools/jq-$CARM_JQ_VERSION"
+    if [[ -x "$target" ]]; then
+        actual="$(sha256sum "$target")"
+        actual="${actual%% *}"
+        if [[ "$actual" == "$checksum" ]] &&
+           "$target" --version | grep -Fx "jq-$CARM_JQ_VERSION" >/dev/null; then
+            printf '%s\n' "$target"
+            return
+        fi
+    fi
+    binary="$(mktemp "$CARM_ROOT/tools/.jq.XXXXXX")" ||
+        _die "could not create temporary jq binary"
+    printf 'Downloading verified jq %s...\n' "$CARM_JQ_VERSION" >&2
+    if ! curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar \
+        "https://github.com/jqlang/jq/releases/download/jq-$CARM_JQ_VERSION/$asset" -o "$binary"; then
+        rm -f -- "$binary"
+        _die "could not download jq $CARM_JQ_VERSION"
+    fi
+    actual="$(sha256sum "$binary")"
+    actual="${actual%% *}"
+    if [[ "$actual" != "$checksum" ]]; then
+        rm -f -- "$binary"
+        _die "jq $CARM_JQ_VERSION SHA-256 verification failed"
+    fi
+    chmod 0755 "$binary"
+    mv -f -- "$binary" "$target"
+    "$target" --version | grep -Fx "jq-$CARM_JQ_VERSION" >/dev/null ||
+        _die "downloaded jq reports an unexpected version"
+    printf '%s\n' "$target"
+}
 _need_root() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || _die "this operation needs root; rerun with sudo"
+}
+_cpkg_filter() {
+    cat <<'JQ'
+def fail($message): error("invalid .cpkg file: " + $message);
+def string_value($key; $default; $required):
+  (if has($key) then .[$key] else $default end) as $value
+  | if ($value | type) != "string" then fail($key + " must be a string")
+    elif ($value | contains("\u0000")) then fail($key + " must not contain NUL")
+    elif ($value | test("[\r\n]")) then fail($key + " must not contain line breaks")
+    elif $required and (($value | test("[^[:space:]]")) | not) then fail($key + " is required")
+    else $value end;
+def list_value($key; $pattern):
+  (if has($key) then .[$key] else [] end) as $value
+  | if ($value | type) != "array" then fail($key + " must be an array")
+    elif any($value[]; type != "string" or length == 0 or contains("\u0000")) then
+      fail($key + " must contain non-empty strings without NUL")
+    elif $pattern != null and any($value[]; (test($pattern) | not)) then
+      fail("invalid value in " + $key)
+    else $value end;
+def safe_relative_path:
+  (startswith("/") | not) and
+  all(split("/")[]; . != "" and . != "." and . != "..");
+if type != "object" then fail("top level must be an object") else . end
+| . as $source
+| (keys - [
+    "format_version", "name", "version", "description", "download_url",
+    "filename", "type", "executable", "sha256", "extract_appimage",
+    "launcher_name", "desktop_name", "icon", "terminal", "category",
+    "mime_types", "dependencies", "patch_commands", "uninstall_commands",
+    "arguments"
+  ]) as $unknown
+| if ($unknown | length) > 0 then fail("unknown field(s): " + ($unknown | join(", "))) else . end
+| if ($source.format_version | type) != "number" or
+     $source.format_version != 1 then
+    fail("format_version must be 1")
+  else . end
+| {
+    name: string_value("name"; ""; true),
+    version: string_value("version"; ""; true),
+    description: string_value("description"; ""; false),
+    download_url: string_value("download_url"; ""; true),
+    filename: string_value("filename"; ""; true),
+    type: string_value("type"; ""; true),
+    executable: string_value("executable"; ""; true),
+    launcher_name: string_value("launcher_name"; .name; false),
+    desktop_name: string_value("desktop_name"; .name; false),
+    sha256: string_value("sha256"; ""; false),
+    extract_appimage: (if has("extract_appimage") then .extract_appimage else false end),
+    terminal: (if has("terminal") then .terminal else false end),
+    icon: string_value("icon"; ""; false),
+    category: string_value("category"; "Utility"; false),
+    dependencies: list_value("dependencies"; "^[a-z0-9][a-z0-9+.-]*$"),
+    patch_commands: list_value("patch_commands"; null),
+    uninstall_commands: list_value("uninstall_commands"; null),
+    arguments: list_value("arguments"; null),
+    mime_types: list_value("mime_types"; "^[A-Za-z0-9][A-Za-z0-9.+-]*/[A-Za-z0-9][A-Za-z0-9.+-]*$")
+  }
+| . as $package
+| if ($package.name | test("^[A-Za-z0-9][A-Za-z0-9._+-]*$") | not) then
+    fail("name contains unsupported characters")
+  elif ($package.download_url | test("^https?://[^/[:space:]?#]+([/?#][^[:space:]]*)?$") | not) then
+    fail("download_url must be an http or https URL")
+  elif ($package.filename == "." or $package.filename == ".." or
+        ($package.filename | test("[/\\\\]"))) then
+    fail("filename must be a simple file name")
+  elif ($package.type != "appimage" and $package.type != "archive" and $package.type != "file") then
+    fail("type must be appimage, archive, or file")
+  elif ($package.executable | safe_relative_path | not) then
+    fail("executable must be a safe relative path")
+  elif ($package.sha256 != "" and ($package.sha256 | test("^[0-9a-fA-F]{64}$") | not)) then
+    fail("sha256 must contain exactly 64 hexadecimal characters")
+  elif ($package.extract_appimage | type) != "boolean" or
+       ($package.terminal | type) != "boolean" then
+    fail("extract_appimage and terminal must be booleans")
+  elif $package.extract_appimage and $package.type != "appimage" then
+    fail("extract_appimage is only valid for appimage packages")
+  elif ($package.launcher_name | test("^[A-Za-z0-9][A-Za-z0-9._+-]*$") | not) then
+    fail("launcher_name contains unsupported characters")
+  elif ($package.icon != "" and ($package.icon | safe_relative_path | not)) then
+    fail("icon must be a safe relative path")
+  else $package end
+| [
+    .name, .version, .description, .download_url, .filename, .type,
+    .executable, .launcher_name, .desktop_name, .sha256,
+    (.extract_appimage | tostring), (.terminal | tostring), .icon, .category,
+    (.dependencies | length | tostring), .dependencies[],
+    (.patch_commands | length | tostring), .patch_commands[],
+    (.uninstall_commands | length | tostring), .uninstall_commands[],
+    (.arguments | length | tostring), .arguments[],
+    (.mime_types | length | tostring), .mime_types[]
+  ]
+| .[]
+| ., "\u0000"
+JQ
 }
 _repo_dir() {
     local source
@@ -40,7 +192,7 @@ _repo_dir() {
     printf '%s\n' "$source"
 }
 _load_package() {
-    local name="$1" manifest package_root parsed_file cursor count
+    local name="$1" manifest package_root parsed_file cursor count jq_bin
     local -a cpkg_values=()
     package_root="$(_repo_dir)"
     if [[ -f "$name" && "$name" == *.cpkg ]]; then
@@ -50,12 +202,10 @@ _load_package() {
         manifest="$package_root/catalog/$name.cpkg"
     fi
     [[ -f "$manifest" ]] || _die "package not found: $name"
-    _have python3 || _die "python3 is required to read .cpkg package files"
-    [[ -f "$package_root/carm-cpkg.py" ]] ||
-        _die "CARM package reader is missing: $package_root/carm-cpkg.py"
+    jq_bin="$(_jq_bin)"
     parsed_file="$(mktemp "${TMPDIR:-/tmp}/carm-cpkg.XXXXXX")" ||
         _die "could not create temporary package metadata file"
-    if ! python3 "$package_root/carm-cpkg.py" "$manifest" > "$parsed_file"; then
+    if ! "$jq_bin" -rj "$(_cpkg_filter)" "$manifest" > "$parsed_file"; then
         rm -f -- "$parsed_file"
         _die "could not load package metadata: $manifest"
     fi
@@ -776,7 +926,7 @@ _update_repo() {
         _die "failed to download or extract the $label snapshot"
     }
     [[ -f "$stage/carm" && -f "$stage/carm-uninstaller.sh" &&
-       -d "$stage/catalog" && -f "$stage/carm-cpkg.py" &&
+       -d "$stage/catalog" &&
        -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
         rm -rf -- "$stage" "$backup_root"
         _die "downloaded CARM snapshot is incomplete"
@@ -883,9 +1033,14 @@ _doctor() {
     printf 'CARM snapshot: %s\n' "$CARM_REPO"
     printf 'Apps:       %s\n' "$CARM_APPS"
     printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
-    for tool in curl tar sha256sum python3; do
+    for tool in curl tar sha256sum; do
         if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
     done
+    if _have jq || [[ -x "$CARM_ROOT/tools/jq-$CARM_JQ_VERSION" ]]; then
+        printf '[ok] jq JSON parser\n'
+    else
+        printf '[missing] jq JSON parser; run the CARM installer to bootstrap it\n'
+    fi
     if _have dpkg-deb || { _have dd && _have head && _have tail; }; then
         printf '[ok] Debian package extractor\n'
     else
@@ -943,6 +1098,10 @@ main() {
         shift
     fi
     command="${1:-help}"
+    if [[ "$command" == "__bootstrap_jq" ]]; then
+        _bootstrap_jq >/dev/null
+        return
+    fi
     case "$command" in
         install|uninstall|remove|upgrade|rollback|update)
             for arg in "$@"; do

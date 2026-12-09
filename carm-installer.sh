@@ -27,7 +27,7 @@ if [[ ! "$GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     exit 1
 fi
 
-for tool in curl tar sha256sum python3; do
+for tool in curl tar sha256sum; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '%s is required to install CARM.\n' "$tool" >&2
         exit 1
@@ -113,12 +113,14 @@ download_branch main "$TEMP_ROOT/main-source" "$MAIN_REVISION"
 if [[ ! -f "$TEMP_ROOT/main-source/carm" ||
       ! -f "$TEMP_ROOT/main-source/carm-uninstaller.sh" ||
       ! -d "$TEMP_ROOT/main-source/catalog" ||
-      ! -f "$TEMP_ROOT/main-source/carm-cpkg.py" ||
       ! -f "$TEMP_ROOT/main-source/environment/environment.sh" ||
       ! -f "$TEMP_ROOT/main-source/environment/asound.conf" ]]; then
     printf 'The downloaded main branch snapshot is missing required CARM files.\n' >&2
     exit 1
 fi
+
+CARM_ROOT="$BASE" CARM_NO_AUTO_UPDATE=1 \
+    bash "$TEMP_ROOT/main-source/carm" __bootstrap_jq >/dev/null
 
 mkdir "$TEMP_ROOT/repo"
 cp -a "$TEMP_ROOT/main-source/." "$TEMP_ROOT/repo/"

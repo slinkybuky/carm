@@ -2,7 +2,7 @@
 
 **ChromeOS Application & Repository Manager**
 
-CARM is a Bash-based application manager for ChromeOS Linux environments. The manager and JSON package catalog live together on the `main` branch.
+CARM is a Bash-based application manager for ChromeOS Linux environments. The manager and CPKG package catalog live together on the `main` branch.
 
 ## Install
 
@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/carm-installer
 
 The installer puts the repository files directly in `/usr/local/share/carm`.
 `/usr/local/bin/carm` is a symlink to `/usr/local/share/carm/carm`; applications
-and generated data live alongside the repository files in `apps/`, `lib/`, and
-`tools/`. It does not install applications.
+and generated data live alongside the repository files in `apps/` and `lib/`.
+It does not install applications.
 
 You can also clone the repository directly into `/usr/local/share/carm` and
 use it without the installer:
@@ -23,11 +23,11 @@ use it without the installer:
 ```bash
 sudo git clone https://github.com/slinkybuky/carm.git /usr/local/share/carm
 sudo ln -s /usr/local/share/carm/carm /usr/local/bin/carm
-sudo /usr/local/share/carm/carm __bootstrap_jq
 ```
 
 The scripts and `catalog/` and `environment/` directories have the same layout
-as the Git repository.
+as the Git repository. CPKG files are Bash shell assignments, so no extra
+parser or binary is needed.
 
 After installation, run:
 
@@ -35,10 +35,8 @@ After installation, run:
 carm doctor
 ```
 
-CARM requires Bash, `curl`, `tar`, and `sha256sum`. The installer downloads a
-pinned jq 1.8.2 binary for the system architecture and verifies its SHA-256;
-it is stored in CARM's managed tools directory and removed by the uninstaller.
-Debian dependencies are retrieved directly; APT is not used.
+CARM requires Bash, `curl`, `tar`, and `sha256sum`. Debian dependencies are
+retrieved directly; APT is not used.
 
 ## Commands
 
@@ -72,10 +70,11 @@ before the command (for example, `carm -v install osu`) or after the package
 name (`carm install osu -v`) to show named steps, detailed output, and progress
 indicators for long-running extraction and patch steps.
 
-## Packages
+## CPKG packages
 
-Packages are JSON instruction files named `catalog/<name>.cpkg`. Install from
-the catalog by name, or provide a local file or URL:
+Package definitions are simple Bash assignment files named
+`catalog/<name>.cpkg`. Install from the catalog by name, or provide a local
+file or URL:
 
 ```bash
 carm install osu
@@ -83,25 +82,34 @@ carm install ./my-app.cpkg
 carm install https://example.com/my-app.cpkg
 ```
 
-The required fields are `format_version`, `name`, `version`, `download_url`,
-`filename`, `type`, and `executable`. Optional fields include `sha256`, `extract_appimage`, `dependencies`, `patch_commands`, and
-`uninstall_commands`. For example:
+The required assignments are `CPKG_FORMAT_VERSION`, `CPKG_NAME`,
+`CPKG_VERSION`, `CPKG_DOWNLOAD_URL`, `CPKG_FILENAME`, `CPKG_TYPE`, and
+`CPKG_EXECUTABLE`. Optional scalar assignments include `CPKG_SHA256`,
+`CPKG_EXTRACT_APPIMAGE`, `CPKG_LAUNCHER_NAME`, `CPKG_DESKTOP_NAME`,
+`CPKG_TERMINAL`, `CPKG_CATEGORY`, and `CPKG_ICON`. Dependencies, commands,
+arguments, and MIME types are Bash arrays:
 
-```json
-{
-  "format_version": 1,
-  "name": "example",
-  "version": "1.0",
-  "download_url": "https://example.com/example.AppImage",
-  "filename": "example.AppImage",
-  "type": "appimage",
-  "executable": "example.AppImage",
-  "dependencies": ["libstdc++6"],
-  "patch_commands": []
-}
+```bash
+CPKG_FORMAT_VERSION=1
+CPKG_NAME="example"
+CPKG_VERSION="1.0"
+CPKG_DOWNLOAD_URL="https://example.com/example.AppImage"
+CPKG_FILENAME="example.AppImage"
+CPKG_TYPE="appimage"
+CPKG_EXECUTABLE="example.AppImage"
+CPKG_DEPENDENCIES=("libstdc++6")
+CPKG_PATCH_COMMANDS=()
 ```
 
-`dependencies` lists Debian runtime package names (`libicu` resolves to the
+Use `CPKG_INSTALL_COMMANDS`, `CPKG_PATCH_COMMANDS`, and
+`CPKG_UNINSTALL_COMMANDS` for shell commands. Each array item is one command;
+multiline commands can be single-quoted array elements. `.cpkg` files are
+shell code: only use files you trust. Install and patch commands run with
+CARM's install privileges; uninstall commands run with the same privileges.
+CARM asks before loading a directly supplied `.cpkg`; catalog files are
+trusted as part of the repository.
+
+`CPKG_DEPENDENCIES` lists Debian runtime package names (`libicu` resolves to the
 current stable ICU runtime package). CARM downloads and verifies these packages
 without APT, extracts shared libraries into a content-versioned
 store under `/usr/local/share/carm/lib`, and reuses an existing copy when
@@ -109,14 +117,11 @@ another app needs the same package version. Each app adds only its declared
 dependency directories to `LD_LIBRARY_PATH`. Shared libraries remain until
 CARM is fully uninstalled.
 
-Patch and uninstall commands are shell code run with CARM's install privileges.
-Only install instruction files you trust. CARM displays and asks before running
-shell commands from a directly supplied `.cpkg` file; catalog packages are
-treated as trusted repository content. Checksums are strongly recommended;
-CARM warns if the downloaded app has no SHA-256.
+Checksums are strongly recommended; CARM warns if the downloaded app has no
+SHA-256.
 
-AppImage `.cpkg` files can set `"extract_appimage": true` and point
-`"executable"` at `squashfs-root/AppRun` to extract the app into its managed
+AppImage `.cpkg` files can set `CPKG_EXTRACT_APPIMAGE=true` and point
+`CPKG_EXECUTABLE` at `squashfs-root/AppRun` to extract the app into its managed
 version directory instead of unpacking to a temporary directory on each launch.
 The osu! `.cpkg` declares `libstdc++6` and Debian's ICU runtime as shared
 dependencies, so those libraries are kept in CARM's shared store instead of

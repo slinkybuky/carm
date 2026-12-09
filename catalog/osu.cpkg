@@ -1,19 +1,18 @@
-{
-  "format_version": 1,
-  "name": "osu",
-  "version": "2026.1117.0-lazer",
-  "description": "osu! rhythm game",
-  "download_url": "https://github.com/ppy/osu/releases/latest/download/osu.AppImage",
-  "filename": "osu.AppImage",
-  "type": "appimage",
-  "executable": "squashfs-root/AppRun",
-  "launcher_name": "osu",
-  "desktop_name": "osu!",
-  "category": "Game",
-  "extract_appimage": true,
-  "dependencies": [
-    "libstdc++6",
-    "libicu"
-  ],
-  "patch_commands": []
-}
+CPKG_FORMAT_VERSION=1
+CPKG_NAME="osu"
+CPKG_VERSION="2026.1117.0-lazer"
+CPKG_DESCRIPTION="osu! rhythm game"
+CPKG_DOWNLOAD_URL="https://github.com/ppy/osu/releases/latest/download/osu.AppImage"
+CPKG_FILENAME="osu.AppImage"
+CPKG_TYPE="appimage"
+CPKG_EXECUTABLE="squashfs-root/AppRun"
+CPKG_LAUNCHER_NAME="osu"
+CPKG_DESKTOP_NAME="osu!"
+CPKG_CATEGORY="Game"
+CPKG_EXTRACT_APPIMAGE=true
+CPKG_DEPENDENCIES=("libstdc++6" "libicu")
+CPKG_INSTALL_COMMANDS=()
+CPKG_PATCH_COMMANDS=()
+CPKG_UNINSTALL_COMMANDS=()
+CPKG_ARGUMENTS=()
+CPKG_MIME_TYPES=()

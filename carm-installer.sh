@@ -54,9 +54,6 @@ if [[ ! -f "$TEMP_ROOT/source/carm" ||
     exit 1
 fi
 
-CARM_ROOT="$BASE" CARM_NO_AUTO_UPDATE=1 \
-    bash "$TEMP_ROOT/source/carm" __bootstrap_jq >/dev/null
-
 if [[ -e "$BIN/carm" || -L "$BIN/carm" ]] &&
    ! { [[ -L "$BIN/carm" &&
          ( "$(readlink "$BIN/carm")" == "$BASE/carm" ||
@@ -70,7 +67,7 @@ cp -a "$TEMP_ROOT/source/." "$BASE/"
 chmod 0755 "$BASE/carm" "$BASE/carm-installer.sh" "$BASE/carm-uninstaller.sh"
 chmod 0644 "$BASE/environment/environment.sh" "$BASE/environment/asound.conf"
 rm -f -- "$BASE/carm-cpkg.py"
-rm -rf -- "$BASE/repo" "$BASE/app-repo" "$BASE/packages"
+rm -rf -- "$BASE/repo" "$BASE/app-repo" "$BASE/packages" "$BASE/tools"
 printf '%s\n' "$REVISION" > "$BASE/.carm-revision"
 (
     cd "$BASE"

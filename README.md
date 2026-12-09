@@ -50,6 +50,7 @@ retrieved directly; APT is not used.
 ```bash
 carm
 carm install <name|file.cpkg|url>
+carm -v <command>            # verbose output for any command
 carm -v install <package>    # show named steps and progress
 carm uninstall <package>
 carm uninstall                 # prompts to remove CARM and its managed apps
@@ -75,10 +76,12 @@ libraries, generated launchers, and state. For a regular installation it also
 removes the CARM files; when run from a Git checkout it leaves the checkout in
 place. It runs each installed package's uninstall commands.
 
-Install and uninstall commands show concise progress by default. Pass `-v`
-before the command (for example, `carm -v install osu`) or after the package
-name (`carm install osu -v`) to show named steps, detailed output, and progress
-indicators for long-running extraction and patch steps.
+Pass `-v` immediately after `carm` to enable verbose output for any command,
+for example, `carm -v info osu`, `carm -v doctor`, or `carm -v install osu`.
+Install and uninstall commands show concise progress by default; verbose mode
+adds details and progress indicators for long-running extraction and patch
+steps. Verbose launch mode reports the executable, runtime environment, and
+application exit status.
 
 ## CPKG packages
 

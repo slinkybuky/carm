@@ -1134,11 +1134,11 @@ EOF
 main() {
     local command arg
     local -a args=() sudo_args=()
-    if [[ "${1:-}" == "-v" || "${1:-}" == "--verbose" ]]; then
+    while [[ "${1:-}" == "-v" || "${1:-}" == "--verbose" ]]; do
         CARM_VERBOSE=1
         export CARM_VERBOSE
         shift
-    fi
+    done
     command="${1:-help}"
     case "$command" in
         install|uninstall|remove|upgrade|rollback|update|repo)
@@ -1152,6 +1152,7 @@ main() {
             command="${1:-help}"
             ;;
     esac
+    _detail "Verbose mode enabled for command: $command"
     [[ "$CARM_VERBOSE" != 1 ]] || sudo_args+=(--verbose)
     if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
         case "$command" in
@@ -1183,13 +1184,18 @@ main() {
             if [[ $# -lt 2 ]]; then _self_uninstall; else _remove_package "$2"; fi
             ;;
         list|ls) _list_packages ;;
-        search) shift; _search_packages "${1:-}" ;;
+        search)
+            _detail "Searching the official and configured local CPKG repositories."
+            shift; _search_packages "${1:-}"
+            ;;
         repo) shift; _manage_repositories "$@" ;;
         info)
             [[ $# -ge 2 ]] || _die "usage: carm info <package>"
             local direct_source=0
             [[ -f "$2" && "$2" == *.cpkg ]] && direct_source=1
             _load_package "$2" "$direct_source"
+            _detail "  CPKG source: $PKG_SOURCE_PATH"
+            _detail "  Dependencies: ${PKG_DEPENDENCIES[*]:-(none)}"
             local status="not installed"
             [[ -L "$CARM_APPS/$PKG_NAME/current" || -d "$CARM_APPS/$PKG_NAME/current" ]] && status="installed"
             printf '%s — %s\nVersion: %s\nStatus: %s\nDownload: %s\nType: %s\n' \

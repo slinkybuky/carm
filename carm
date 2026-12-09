@@ -804,7 +804,7 @@ _remove_package() {
 }
 _launch_package() {
     local mode="$1" name="$2"; shift 2
-    local base="$CARM_APPS/$name" current executable arg library_dir library_path=""
+    local base="$CARM_APPS/$name" current executable arg library_dir library_path="" status
     [[ -L "$base/current" || -d "$base/current" ]] || _die "application is not installed: $name"
     current="$(readlink -f "$base/current")"
     APP_DIR="$current"
@@ -842,6 +842,21 @@ _launch_package() {
     if [[ "$mode" == "--detached" ]]; then
         nohup "$executable" "${args[@]}" >/dev/null 2>&1 </dev/null &
     else
+        if [[ "$CARM_VERBOSE" == 1 ]]; then
+            _note "Launching $name $PKG_VERSION..."
+            _detail "  Executable: $executable"
+            _detail "  App directory: $current"
+            [[ -z "${APPDIR:-}" ]] || _detail "  APPDIR: $APPDIR"
+            [[ -z "${LD_LIBRARY_PATH:-}" ]] || _detail "  LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
+            [[ -z "${XCOMPOSEFILE:-}" ]] || _detail "  XCOMPOSEFILE: $XCOMPOSEFILE"
+            if "$executable" "${args[@]}"; then
+                _note "$name exited with status 0."
+                return 0
+            else
+                status=$?
+                _die "$name exited with status $status"
+            fi
+        fi
         exec "$executable" "${args[@]}"
     fi
 }

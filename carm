@@ -47,6 +47,7 @@ _load_package() {
     unset PKG_NAME PKG_VERSION PKG_DESCRIPTION PKG_URL PKG_FILENAME PKG_SHA256
     unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
     unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
+    unset PKG_INSTALL_STEP_NAMES PKG_PATCH_STEP_NAMES PKG_UNINSTALL_STEP_NAMES
     unset PKG_ARGS PKG_UPDATE_STRATEGY PKG_CATEGORY PKG_MIME_TYPES PKG_LAUNCHER_NAME
     unset PKG_APPIMAGE_EXTRACT
     unset CARM_GLOBAL_PATCH_COMMANDS
@@ -86,7 +87,7 @@ _load_package() {
     PKG_UPDATE_STRATEGY="${PKG_UPDATE_STRATEGY:-manifest}"
 }
 _run_commands() {
-    local phase="$1" command index=0 total output_file status
+    local phase="$1" command index=0 total output_file status step_name names_var
     shift
     local -a commands=("$@")
     total="${#commands[@]}"
@@ -96,14 +97,46 @@ _run_commands() {
     fi
     for command in "${commands[@]}"; do
         index=$((index + 1))
-        _note "  $phase step $index/$total..."
+        case "$phase" in
+            install) names_var=PKG_INSTALL_STEP_NAMES ;;
+            patch) names_var=PKG_PATCH_STEP_NAMES ;;
+            uninstall) names_var=PKG_UNINSTALL_STEP_NAMES ;;
+            *) names_var= ;;
+        esac
+        step_name=""
+        if [[ -n "$names_var" ]] && declare -p "$names_var" >/dev/null 2>&1; then
+            local -n step_names="$names_var"
+            step_name="${step_names[index-1]:-}"
+            unset -n step_names
+        fi
+        if [[ -n "$step_name" ]]; then
+            step_name="$step_name ($index/$total)"
+        fi
+        if [[ -z "$step_name" ]]; then
+            case "$phase" in
+                global\ patch) step_name="ChromeOS patch $index/$total" ;;
+                patch) step_name="Package patch $index/$total" ;;
+                uninstall) step_name="Uninstall step $index/$total" ;;
+                *) step_name="$phase step $index/$total" ;;
+            esac
+        fi
+        if [[ "$CARM_VERBOSE" != 1 || "$phase" == install ]]; then
+            _note "  $step_name..."
+        fi
         if [[ "$CARM_VERBOSE" == 1 ]]; then
-            _detail "  Command: $command"
-            APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
-            DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
-            PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
-            bash -Eeuo pipefail -c "$command" ||
-                _die "$PKG_NAME: $phase command $index/$total failed"
+            if [[ "$phase" == install ]]; then
+                APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+                DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
+                PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
+                bash -Eeuo pipefail -c "$command" ||
+                    _die "$PKG_NAME: $step_name failed"
+            else
+                _run_with_progress "$step_name" env \
+                    APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+                    DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
+                    PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
+                    bash -Eeuo pipefail -c "$command"
+            fi
         else
             output_file="$(mktemp "${TMPDIR:-/tmp}/carm-command.XXXXXX")" ||
                 _die "could not create temporary command output file"
@@ -116,7 +149,7 @@ _run_commands() {
                 status=$?
                 cat -- "$output_file" >&2
                 rm -f -- "$output_file"
-                _die "$PKG_NAME: $phase command $index/$total failed (exit $status)"
+                _die "$PKG_NAME: ${step_name:-$phase step $index/$total} failed (exit $status)"
             fi
         fi
     done
@@ -129,6 +162,35 @@ _hash_file() {
 }
 _safe_desktop_value() {
     printf '%s' "$1" | tr -d '\r\n'
+}
+_run_with_progress() {
+    local label="$1" output_file status pid position=0 bar
+    shift
+    output_file="$(mktemp "${TMPDIR:-/tmp}/carm-progress.XXXXXX")" ||
+        _die "could not create temporary progress output file"
+    "$@" >"$output_file" 2>&1 &
+    pid=$!
+    if [[ "$CARM_VERBOSE" == 1 && -t 2 ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            bar="                    "
+            bar="${bar:0:position}#${bar:position+1}"
+            printf '\r  %-34s [%s]' "$label" "$bar" >&2
+            position=$(((position + 1) % 20))
+            sleep 0.12
+        done
+    else
+        _note "$label..."
+    fi
+    if wait "$pid"; then
+        if [[ "$CARM_VERBOSE" == 1 ]]; then cat -- "$output_file"; fi
+        [[ ! -t 2 || "$CARM_VERBOSE" != 1 ]] || printf '\r\033[K  %s complete.\n' "$label" >&2
+        rm -f -- "$output_file"
+    else
+        status=$?
+        cat -- "$output_file" >&2
+        rm -f -- "$output_file"
+        _die "$label failed (exit $status)"
+    fi
 }
 _remote_revision() {
     local branch="$1" response
@@ -325,15 +387,12 @@ _install_package() {
     _note "Extracting package..."
     case "$PKG_TYPE" in
         appimage)
-            cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME"
+            _run_with_progress "Staging AppImage" cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME"
             if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
                 chmod 0755 "$stage/$PKG_FILENAME" ||
                     _die "$name: could not prepare AppImage for extraction"
-                _note "Extracting AppImage into the managed application directory..."
-                (
-                    cd "$stage"
-                    "./$PKG_FILENAME" --appimage-extract
-                ) || _die "$name: AppImage extraction failed"
+                _run_with_progress "Extracting AppImage" bash -c \
+                    'cd "$1" && "./$2" --appimage-extract' _ "$stage" "$PKG_FILENAME"
                 [[ -d "$stage/squashfs-root" ]] ||
                     _die "$name: AppImage did not create squashfs-root"
                 chmod 0755 "$stage/squashfs-root" ||
@@ -341,23 +400,22 @@ _install_package() {
                 rm -f -- "$stage/$PKG_FILENAME"
             fi
             ;;
-        file) cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
+        file) _run_with_progress "Staging package" cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
         archive)
             case "$PKG_FILENAME" in
-                *.tar.gz|*.tgz) tar -xzf "$DOWNLOAD_FILE" -C "$stage" ;;
-                *.tar.xz|*.txz) tar -xJf "$DOWNLOAD_FILE" -C "$stage" ;;
-                *.tar.bz2|*.tbz2) tar -xjf "$DOWNLOAD_FILE" -C "$stage" ;;
-                *.tar.zst|*.tzst) tar --zstd -xf "$DOWNLOAD_FILE" -C "$stage" ;;
-                *.zip) _have unzip || _die "unzip is required"; unzip -q "$DOWNLOAD_FILE" -d "$stage" ;;
+                *.tar.gz|*.tgz) _run_with_progress "Extracting archive" tar -xzf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.xz|*.txz) _run_with_progress "Extracting archive" tar -xJf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.bz2|*.tbz2) _run_with_progress "Extracting archive" tar -xjf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.tar.zst|*.tzst) _run_with_progress "Extracting archive" tar --zstd -xf "$DOWNLOAD_FILE" -C "$stage" ;;
+                *.zip) _have unzip || _die "unzip is required"; _run_with_progress "Extracting archive" unzip -q "$DOWNLOAD_FILE" -d "$stage" ;;
                 *) _die "$name: unsupported archive extension: $PKG_FILENAME" ;;
             esac
             ;;
     esac
     _note "Running install commands for $name..."
     _run_commands "install" "${PKG_INSTALL_COMMANDS[@]}"
-    _note "Applying shared patches for $name..."
+    _note "Patching package for ChromeOS..."
     _run_commands "global patch" "${CARM_GLOBAL_PATCH_COMMANDS[@]}"
-    _note "Applying patches for $name..."
     _run_commands "patch" "${PKG_PATCH_COMMANDS[@]}"
     _note "Checking installed files..."
     if [[ -n "${PKG_ICON:-}" && -f "$package_dir/$PKG_ICON" ]]; then
@@ -611,7 +669,7 @@ CARM — ChromeOS Application & Repository Manager
 
 Usage:
   carm                         Show help
-  carm -v <command>            Show detailed output and package commands
+  carm -v <command>            Show named steps, progress, and detailed output
   carm <application> [args...] Launch an application in the terminal
   carm install [package]       Install a package (no name: show available packages)
   carm uninstall [package]     Remove a package; no name: remove CARM and managed apps
@@ -631,7 +689,7 @@ EOF
 }
 main() {
     local command arg
-    local -a args=()
+    local -a args=() sudo_args=()
     if [[ "${1:-}" == "-v" || "${1:-}" == "--verbose" ]]; then
         CARM_VERBOSE=1
         export CARM_VERBOSE
@@ -650,13 +708,14 @@ main() {
             command="${1:-help}"
             ;;
     esac
+    [[ "$CARM_VERBOSE" != 1 ]] || sudo_args+=(--verbose)
     if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
         case "$command" in
-            update|upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@" ;;
+            update|upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@" ;;
             install|uninstall|remove)
                 if [[ "$command" != "install" || $# -ge 2 ]]; then
                     _have sudo || _die "sudo is required for this operation"
-                    exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "$@"
+                    exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@"
                 fi
                 ;;
         esac

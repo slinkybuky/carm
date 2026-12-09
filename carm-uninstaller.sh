@@ -49,13 +49,16 @@ elif [[ -f "$BIN/carm" ]] && grep -q '^# CARM managed command$' "$BIN/carm" 2>/d
     rm -f "$BIN/carm"
 fi
 
-rm -rf -- "$APPS" "$LIB_DIR" "$BASE/tools" "$STATE/cache" "$STATE/installed" "$STATE/tmp"
+rm -rf -- "$APPS" "$LIB_DIR" "$BASE/tools" \
+    "$STATE/cache" "$STATE/installed" "$STATE/tmp"
+rm -f -- "$STATE/repos"
 rm -f -- "$LOCK"
 if [[ -d "$STATE" ]] && ! rmdir -- "$STATE"; then
     printf 'Left non-empty CARM state directory: %s\n' "$STATE" >&2
 fi
 
 if [[ ! -d "$BASE/.git" ]]; then
+    rm -rf -- "$BASE/catalog"
     rm -rf -- "$BASE/catalog" "$BASE/environment" "$BASE/repo" "$BASE/app-repo" "$BASE/packages"
     rm -f -- "$BASE/carm" "$BASE/carm-installer.sh" "$BASE/carm-uninstaller.sh"
     rm -f -- "$BASE/README.md" "$BASE/.gitignore" "$BASE/.carm-revision" "$BASE/.carm-tree-hash"

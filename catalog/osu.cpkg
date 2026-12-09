@@ -10,9 +10,15 @@ CPKG_LAUNCHER_NAME="osu"
 CPKG_DESKTOP_NAME="osu!"
 CPKG_CATEGORY="Game"
 CPKG_EXTRACT_APPIMAGE=true
+CPKG_COMPOSE_FILE="Compose"
 CPKG_DEPENDENCIES=("libstdc++6" "libicu")
 CPKG_INSTALL_COMMANDS=()
-CPKG_PATCH_COMMANDS=()
+CPKG_PATCH_COMMANDS=(
+    'compose_file="${XCOMPOSEFILE:-/usr/share/X11/locale/en_US.UTF-8/Compose}"
+    if [[ -f "$compose_file" ]] && grep -q "dead_hamza" "$compose_file"; then
+        grep -v "dead_hamza" "$compose_file" > "$APP_DIR/Compose"
+    fi'
+)
 CPKG_UNINSTALL_COMMANDS=()
 CPKG_ARGUMENTS=()
 CPKG_MIME_TYPES=()

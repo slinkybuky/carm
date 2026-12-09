@@ -44,10 +44,10 @@ printf 'Downloading the CARM repository files...\n'
 curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 120 \
     "https://codeload.github.com/$GITHUB_REPO/tar.gz/$REVISION" -o "$TEMP_ROOT/carm.tar.gz"
 mkdir "$TEMP_ROOT/source"
-tar -xzf "$TEMP_ROOT/carm.tar.gz" --strip-components=1 -C "$TEMP_ROOT/source"
+tar -xzf "$TEMP_ROOT/carm.tar.gz" --exclude='*/catalog' --exclude='*/catalog/*' \
+    --strip-components=1 -C "$TEMP_ROOT/source"
 if [[ ! -f "$TEMP_ROOT/source/carm" ||
       ! -f "$TEMP_ROOT/source/carm-uninstaller.sh" ||
-      ! -d "$TEMP_ROOT/source/catalog" ||
       ! -f "$TEMP_ROOT/source/environment/environment.sh" ||
       ! -f "$TEMP_ROOT/source/environment/asound.conf" ]]; then
     printf 'The downloaded CARM files are incomplete.\n' >&2
@@ -68,6 +68,9 @@ chmod 0755 "$BASE/carm" "$BASE/carm-installer.sh" "$BASE/carm-uninstaller.sh"
 chmod 0644 "$BASE/environment/environment.sh" "$BASE/environment/asound.conf"
 rm -f -- "$BASE/carm-cpkg.py"
 rm -rf -- "$BASE/repo" "$BASE/app-repo" "$BASE/packages" "$BASE/tools"
+if [[ ! -d "$BASE/.git" ]]; then
+    rm -rf -- "$BASE/catalog"
+fi
 printf '%s\n' "$REVISION" > "$BASE/.carm-revision"
 (
     cd "$BASE"

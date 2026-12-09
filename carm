@@ -14,6 +14,8 @@ CARM_ENV_DIR="${CARM_ENV_DIR:-$CARM_ROOT/environment}"
 CARM_LOCK="${CARM_LOCK:-$CARM_STATE/update.lock}"
 CARM_NO_AUTO_UPDATE="${CARM_NO_AUTO_UPDATE:-0}"
 CARM_VERBOSE="${CARM_VERBOSE:-0}"
+CARM_REMOTE_CACHE=""
+CARM_REMOTE_REVISION=""
 
 _die() { printf 'carm: %s\n' "$*" >&2; exit 1; }
 _note() { printf '%s\n' "$*"; }
@@ -23,24 +25,80 @@ _have() { command -v "$1" >/dev/null 2>&1; }
 _need_root() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || _die "this operation needs root; rerun with sudo"
 }
-_repo_dir() {
-    if [[ -d "$CARM_ROOT/catalog" ]]; then
-        printf '%s\n' "$CARM_ROOT"
-        return
+_cleanup_remote_cache() {
+    [[ -z "$CARM_REMOTE_CACHE" ]] || rm -rf -- "$CARM_REMOTE_CACHE"
+}
+trap _cleanup_remote_cache EXIT
+_remote_cache_init() {
+    [[ -n "$CARM_REMOTE_CACHE" ]] && return 0
+    CARM_REMOTE_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/carm-catalog.XXXXXX")" ||
+        _die "could not create temporary package catalog directory"
+}
+_ensure_official_index() {
+    local index="$CARM_REMOTE_CACHE/index" temporary name
+    [[ -s "$index" ]] && return 0
+    [[ "$CARM_GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+        _die "invalid CARM GitHub repository: $CARM_GITHUB_REPO"
+    CARM_REMOTE_REVISION="$(_remote_revision main)" ||
+        _die "could not contact the official CPKG repository on GitHub"
+    [[ "$CARM_REMOTE_REVISION" =~ ^[0-9a-f]{40}$ ]] ||
+        _die "could not determine the official CPKG repository revision"
+    temporary="$index.tmp"
+    curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 30 \
+        "https://raw.githubusercontent.com/$CARM_GITHUB_REPO/$CARM_REMOTE_REVISION/catalog/index" \
+        -o "$temporary" ||
+        _die "could not download the official CPKG package index"
+    while IFS= read -r name || [[ -n "$name" ]]; do
+        [[ -z "$name" || "$name" == \#* ]] && continue
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+            _die "official CPKG package index contains an invalid entry"
+    done < "$temporary"
+    mv -- "$temporary" "$index"
+}
+_resolve_package() {
+    local name="$1" repo manifest
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+        _die "invalid package name: $name"
+    _remote_cache_init
+    _ensure_official_index
+    if grep -Fqx -- "$name" "$CARM_REMOTE_CACHE/index"; then
+        manifest="$CARM_REMOTE_CACHE/$name.cpkg"
+        if [[ ! -s "$manifest" ]]; then
+            curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 30 \
+                "https://raw.githubusercontent.com/$CARM_GITHUB_REPO/$CARM_REMOTE_REVISION/catalog/$name.cpkg" \
+                -o "$manifest" ||
+                _die "could not download official package instructions for $name"
+        fi
+        CPKG_RESOLVED_MANIFEST="$manifest"
+        CPKG_RESOLVED_REPOSITORY="official"
+        return 0
     fi
-    [[ -d "$(dirname -- "$CARM_SCRIPT")/catalog" ]] ||
-        _die "CPKG package catalog is not installed; manager commands remain available"
-    dirname -- "$CARM_SCRIPT"
+    [[ -f "$CARM_STATE/repos" ]] || return 1
+    while IFS= read -r repo || [[ -n "$repo" ]]; do
+        [[ -n "$repo" && "$repo" != \#* ]] || continue
+        manifest="$repo/$name.cpkg"
+        if [[ -f "$manifest" ]]; then
+            CPKG_RESOLVED_MANIFEST="$manifest"
+            CPKG_RESOLVED_REPOSITORY="$repo"
+            return 0
+        fi
+    done < "${CARM_STATE}/repos"
+    return 1
+}
+_package_available() {
+    _resolve_package "$1"
 }
 _load_package() {
-    local name="$1" manifest package_root answer key declaration attrs value item direct_source="${2:-0}"
+    local name="$1" manifest answer key declaration attrs value item expected_name="" direct_source="${2:-0}"
     local -a path_parts=()
-    package_root="$(_repo_dir)"
     if [[ -f "$name" && "$name" == *.cpkg ]]; then
         manifest="$name"
     else
         [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
-        manifest="$package_root/catalog/$name.cpkg"
+        expected_name="$name"
+        _resolve_package "$name" ||
+            _die "package not found in the official or configured CPKG repositories: $name"
+        manifest="$CPKG_RESOLVED_MANIFEST"
     fi
     [[ -f "$manifest" ]] || _die "package not found: $name"
     if [[ "$direct_source" == 1 ]]; then
@@ -56,16 +114,18 @@ _load_package() {
     fi
     CPKG_FORMAT_VERSION= CPKG_NAME= CPKG_VERSION= CPKG_DESCRIPTION=
     CPKG_DOWNLOAD_URL= CPKG_FILENAME= CPKG_TYPE= CPKG_EXECUTABLE=
-    CPKG_LAUNCHER_NAME= CPKG_DESKTOP_NAME= CPKG_SHA256=
+    CPKG_LAUNCHER_NAME= CPKG_DESKTOP_NAME= CPKG_SHA256= CPKG_COMPOSE_FILE=
     CPKG_EXTRACT_APPIMAGE=false CPKG_TERMINAL=false CPKG_ICON=
     CPKG_CATEGORY=Utility
     CPKG_DEPENDENCIES=() CPKG_INSTALL_COMMANDS=() CPKG_PATCH_COMMANDS=()
     CPKG_UNINSTALL_COMMANDS=() CPKG_ARGUMENTS=() CPKG_MIME_TYPES=()
     CPKG_INSTALL_STEP_NAMES=() CPKG_PATCH_STEP_NAMES=() CPKG_UNINSTALL_STEP_NAMES=()
     source "$manifest" >/dev/null
+    [[ -z "$expected_name" || "$CPKG_NAME" == "$expected_name" ]] ||
+        _die "$manifest: CPKG_NAME does not match package name $expected_name"
     for key in CPKG_FORMAT_VERSION CPKG_NAME CPKG_VERSION CPKG_DESCRIPTION \
         CPKG_DOWNLOAD_URL CPKG_FILENAME CPKG_TYPE CPKG_EXECUTABLE \
-        CPKG_LAUNCHER_NAME CPKG_DESKTOP_NAME CPKG_SHA256 CPKG_EXTRACT_APPIMAGE \
+        CPKG_LAUNCHER_NAME CPKG_DESKTOP_NAME CPKG_SHA256 CPKG_COMPOSE_FILE CPKG_EXTRACT_APPIMAGE \
         CPKG_TERMINAL CPKG_ICON CPKG_CATEGORY; do
         declaration="$(declare -p "$key" 2>/dev/null)" ||
             _die "$manifest: $key must be a scalar"
@@ -116,6 +176,15 @@ _load_package() {
                 _die "$manifest: unsafe path component in CPKG_ICON"
         done
     fi
+    if [[ -n "$CPKG_COMPOSE_FILE" ]]; then
+        [[ "$CPKG_COMPOSE_FILE" != /* ]] ||
+            _die "$manifest: CPKG_COMPOSE_FILE must be relative"
+        IFS=/ read -r -a path_parts <<< "$CPKG_COMPOSE_FILE"
+        for item in "${path_parts[@]}"; do
+            [[ -n "$item" && "$item" != "." && "$item" != ".." ]] ||
+                _die "$manifest: unsafe path component in CPKG_COMPOSE_FILE"
+        done
+    fi
     for key in CPKG_DEPENDENCIES CPKG_INSTALL_COMMANDS CPKG_PATCH_COMMANDS \
         CPKG_UNINSTALL_COMMANDS CPKG_ARGUMENTS CPKG_MIME_TYPES \
         CPKG_INSTALL_STEP_NAMES CPKG_PATCH_STEP_NAMES CPKG_UNINSTALL_STEP_NAMES; do
@@ -145,6 +214,7 @@ _load_package() {
     PKG_APPIMAGE_EXTRACT="$CPKG_EXTRACT_APPIMAGE"
     PKG_TERMINAL="$CPKG_TERMINAL"
     PKG_ICON="$CPKG_ICON"
+    PKG_COMPOSE_FILE="$CPKG_COMPOSE_FILE"
     PKG_CATEGORY="$CPKG_CATEGORY"
     PKG_DEPENDENCIES=("${CPKG_DEPENDENCIES[@]}")
     PKG_INSTALL_COMMANDS=("${CPKG_INSTALL_COMMANDS[@]}")
@@ -438,7 +508,8 @@ _download_branch() {
         return 1
     fi
     mkdir -p "$destination"
-    if ! tar -xzf "$archive" --strip-components=1 -C "$destination"; then
+    if ! tar -xzf "$archive" --exclude='*/catalog' --exclude='*/catalog/*' \
+        --strip-components=1 -C "$destination"; then
         rm -f -- "$archive"
         return 1
     fi
@@ -533,12 +604,11 @@ _auto_update_check() {
 
 _install_package() {
     local request="$1" name expected_name="" stage="" download_dir="" final_dir old_link manifest_hash base
-    local package_dir package_root manifest_source manifest_download="" direct_source=0
+    local package_dir manifest_source manifest_download="" direct_source=0
     local answer dependency library_path library_paths=""
     local -a resolved_lib_dirs=()
     _need_root
     mkdir -p "$CARM_STATE/tmp" "$CARM_LIB_DIR"
-    package_root="$(_repo_dir)"
     if [[ "$request" =~ ^https?://[^[:space:]]+\.cpkg([?#][^[:space:]]*)?$ ]]; then
         manifest_download="$(mktemp "$CARM_STATE/tmp/manifest.XXXXXX.cpkg")" ||
             _die "could not create temporary .cpkg file"
@@ -560,19 +630,21 @@ _install_package() {
     elif [[ "$request" == *.cpkg && "$request" != */* ]]; then
         name="${request%.cpkg}"
         expected_name="$name"
-        manifest_source="$package_root/catalog/$name.cpkg"
+        manifest_source="$name"
     else
         name="$request"
         [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || _die "invalid package name or .cpkg path: $request"
         expected_name="$name"
-        manifest_source="$package_root/catalog/$name.cpkg"
+        manifest_source="$name"
     fi
     cleanup_install() {
         rm -rf -- "${stage:-}" "${download_dir:-}"
         [[ -z "$manifest_download" ]] || rm -f -- "$manifest_download"
+        _cleanup_remote_cache
     }
     trap cleanup_install EXIT
     _load_package "$manifest_source" "$direct_source"
+    manifest_source="$PKG_SOURCE_PATH"
     name="$PKG_NAME"
     [[ -z "$expected_name" || "$name" == "$expected_name" ]] ||
         _die "catalog file name does not match package name: $manifest_source"
@@ -600,6 +672,7 @@ _install_package() {
         _write_desktop_entry "$name" "$final_dir"
         _note "$name $PKG_VERSION is already downloaded; activated it."
         rm -f -- "$manifest_download"
+        _cleanup_remote_cache
         trap - EXIT
         return 0
     fi
@@ -693,11 +766,12 @@ _install_package() {
     mkdir -p "$CARM_STATE/installed"
     printf 'name=%q\nversion=%q\nmanifest_revision=%q\nlauncher=%q\nrepository_revision=%q\n' \
         "$name" "$PKG_VERSION" "$manifest_hash" "$PKG_LAUNCHER_NAME" \
-        "$(cat "$(_repo_dir)/.carm-revision" 2>/dev/null || printf unknown)" \
+        "${CARM_REMOTE_REVISION:-unknown}" \
         > "$CARM_STATE/installed/$name"
     _note "Installed $name $PKG_VERSION."
     rm -rf -- "$download_dir"
     rm -f -- "$manifest_download"
+    _cleanup_remote_cache
     trap - EXIT
 }
 _remove_package() {
@@ -710,8 +784,8 @@ _remove_package() {
             _load_package "$current/.cpkg"
             APP_DIR="$current" DOWNLOAD_FILE=""
             _run_commands "uninstall" "${PKG_UNINSTALL_COMMANDS[@]}"
-        elif [[ -f "$(_repo_dir)/catalog/$name.cpkg" ]]; then
-            _load_package "$name"
+        elif _package_available "$name"; then
+            _load_package "$CPKG_RESOLVED_MANIFEST"
             APP_DIR="$current" DOWNLOAD_FILE=""
             _run_commands "uninstall" "${PKG_UNINSTALL_COMMANDS[@]}"
         else
@@ -757,6 +831,9 @@ _launch_package() {
     if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
         export APPDIR="$current/squashfs-root"
     fi
+    if [[ -n "$PKG_COMPOSE_FILE" && -f "$current/$PKG_COMPOSE_FILE" ]]; then
+        export XCOMPOSEFILE="$current/$PKG_COMPOSE_FILE"
+    fi
     if [[ -f "$CARM_ENV_DIR/environment.sh" ]]; then
         # shellcheck source=/dev/null
         source "$CARM_ENV_DIR/environment.sh"
@@ -780,21 +857,117 @@ _list_packages() {
     done
 }
 _search_packages() {
-    local query="${1:-}" dir name description
-    if [[ ! -d "$CARM_ROOT/catalog" &&
-          ! -d "$(dirname -- "$CARM_SCRIPT")/catalog" ]]; then
-        _note "CPKG package catalog is not installed; manager commands remain available."
-        return 0
-    fi
-    for dir in "$(_repo_dir)"/catalog/*.cpkg; do
-        [[ -f "$dir" ]] || continue
-        _load_package "$dir"
+    local query="${1:-}" name description manifest repo
+    local -A seen=()
+    _remote_cache_init
+    _ensure_official_index
+    while IFS= read -r name || [[ -n "$name" ]]; do
+        [[ -n "$name" && "$name" != \#* ]] || continue
+        _resolve_package "$name"
+        manifest="$CPKG_RESOLVED_MANIFEST"
+        _load_package "$manifest"
+        [[ "$PKG_NAME" == "$name" ]] ||
+            _die "$manifest: CPKG_NAME does not match official index entry $name"
         name="$PKG_NAME"
         description="$PKG_DESCRIPTION"
+        seen["$name"]=1
         if [[ -z "$query" || "$name $description" == *"$query"* ]]; then
-            printf '%-24s %s\n' "$name" "$description"
+            printf '%-24s %s [official]\n' "$name" "$description"
         fi
-    done
+    done < "$CARM_REMOTE_CACHE/index"
+    [[ -f "$CARM_STATE/repos" ]] || return 0
+    while IFS= read -r repo || [[ -n "$repo" ]]; do
+        [[ -n "$repo" && "$repo" != \#* ]] || continue
+        if [[ ! -d "$repo" ]]; then
+            _warn "configured CPKG repository is missing: $repo"
+            continue
+        fi
+        for manifest in "$repo"/*.cpkg; do
+            [[ -f "$manifest" ]] || continue
+            name="$(basename -- "$manifest" .cpkg)"
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+                _die "invalid CPKG filename in repository $repo: $manifest"
+            [[ -z "${seen[$name]:-}" ]] || continue
+            _load_package "$manifest"
+            [[ "$PKG_NAME" == "$name" ]] ||
+                _die "$manifest: CPKG_NAME does not match filename $name"
+            name="$PKG_NAME"
+            description="$PKG_DESCRIPTION"
+            seen["$name"]=1
+            if [[ -z "$query" || "$name $description" == *"$query"* ]]; then
+                printf '%-24s %s [%s]\n' "$name" "$description" "$repo"
+            fi
+        done
+    done < "$CARM_STATE/repos"
+}
+_manage_repositories() {
+    local action="${1:-list}" path canonical answer temporary
+    case "$action" in
+        list)
+            printf 'Official repository: https://github.com/%s (always takes priority)\n' "$CARM_GITHUB_REPO"
+            if [[ ! -s "$CARM_STATE/repos" ]]; then
+                _note "No additional local repositories configured."
+                return 0
+            fi
+            while IFS= read -r path || [[ -n "$path" ]]; do
+                [[ -n "$path" && "$path" != \#* ]] || continue
+                printf 'Local repository:   %s\n' "$path"
+            done < "$CARM_STATE/repos"
+            ;;
+        add)
+            _need_root
+            [[ $# -ge 2 ]] || _die "usage: carm repo add <folder>"
+            path="$2"
+            [[ -d "$path" ]] || _die "repository folder does not exist: $path"
+            canonical="$(cd -- "$path" && pwd -P)" ||
+                _die "could not resolve repository folder: $path"
+            [[ "$canonical" != *$'\n'* && "$canonical" != *$'\r'* ]] ||
+                _die "repository paths cannot contain line breaks"
+            shopt -s nullglob
+            local -a manifests=("$canonical"/*.cpkg)
+            (( ${#manifests[@]} > 0 )) || _die "repository folder has no .cpkg files: $canonical"
+            mkdir -p "$CARM_STATE"
+            if grep -Fqx -- "$canonical" "$CARM_STATE/repos" 2>/dev/null; then
+                _note "Repository is already configured: $canonical"
+                return 0
+            fi
+            _warn "CPKG files are shell code; commands from this repository may run with root privileges."
+            [[ -t 0 ]] || _die "repository trust confirmation requires an interactive terminal"
+            read -r -p "Trust and add $canonical? [y/N] " answer ||
+                _die "repository confirmation was not received"
+            case "${answer,,}" in
+                y|yes) ;;
+                *) _die "operation cancelled" ;;
+            esac
+            printf '%s\n' "$canonical" >> "$CARM_STATE/repos"
+            _note "Added local CPKG repository: $canonical"
+            ;;
+        remove)
+            _need_root
+            [[ $# -ge 2 ]] || _die "usage: carm repo remove <folder>"
+            path="$2"
+            if [[ -d "$path" ]]; then
+                canonical="$(cd -- "$path" && pwd -P)" ||
+                    _die "could not resolve repository folder: $path"
+            elif [[ "$path" == /* ]]; then
+                canonical="$path"
+            else
+                canonical="$PWD/$path"
+            fi
+            [[ "$canonical" != *$'\n'* && "$canonical" != *$'\r'* ]] ||
+                _die "repository paths cannot contain line breaks"
+            [[ -f "$CARM_STATE/repos" ]] ||
+                _die "local CPKG repository is not configured: $canonical"
+            grep -Fqx -- "$canonical" "$CARM_STATE/repos" ||
+                _die "local CPKG repository is not configured: $canonical"
+            temporary="$(mktemp "$CARM_STATE/repos.XXXXXX")" ||
+                _die "could not update CPKG repository configuration"
+            grep -Fvx -- "$canonical" "$CARM_STATE/repos" > "$temporary" || true
+            mv -- "$temporary" "$CARM_STATE/repos"
+            _note "Removed local CPKG repository: $canonical"
+            ;;
+        *) _die "usage: carm repo [list|add <folder>|remove <folder>]" ;;
+    esac
 }
 _update_repo() {
     local repo="${1:-$CARM_ROOT}" label="${2:-CARM}"
@@ -826,7 +999,7 @@ _update_repo() {
         _die "failed to download or extract the $label files"
     }
     [[ -f "$stage/carm" && -f "$stage/carm-uninstaller.sh" &&
-       -d "$stage/catalog" && -d "$stage/environment" &&
+       -d "$stage/environment" &&
        -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
         rm -rf -- "$stage"
         _die "downloaded CARM files are incomplete"
@@ -837,12 +1010,12 @@ _update_repo() {
     }
     chmod 0755 "$repo/carm" "$repo/carm-installer.sh" "$repo/carm-uninstaller.sh"
     rm -f -- "$repo/carm-cpkg.py"
-    rm -rf -- "$repo/repo" "$repo/app-repo" "$repo/packages" "$repo/tools"
+    rm -rf -- "$repo/catalog" "$repo/repo" "$repo/app-repo" "$repo/packages" "$repo/tools"
     rm -rf -- "$stage"
     _note "$label updated."
 }
 _upgrade_packages() {
-    local name package_name current_manifest catalog_manifest
+    local name package_name current_manifest
     if [[ $# -gt 0 ]]; then
         _install_package "$1"
         return
@@ -852,8 +1025,7 @@ _upgrade_packages() {
     for name in "$CARM_APPS"/*; do
         [[ -L "$name/current" ]] || continue
         package_name="$(basename "$name")"
-        catalog_manifest="$(_repo_dir)/catalog/$package_name.cpkg"
-        if [[ -f "$catalog_manifest" ]]; then
+        if _package_available "$package_name"; then
             _install_package "$package_name"
         else
             current_manifest="$(readlink -f "$name/current")/.cpkg"
@@ -894,10 +1066,11 @@ _doctor() {
     else
         printf '[missing] dpkg-deb or dd/head/tail is required for shared libraries\n'
     fi
-    if [[ -d "$CARM_ROOT/catalog" ]]; then
-        printf '[ok] CPKG package catalog is present\n'
+    printf '[ok] official CPKG repository: https://github.com/%s (fetched on demand)\n' "$CARM_GITHUB_REPO"
+    if [[ -s "$CARM_STATE/repos" ]]; then
+        printf '[ok] local CPKG repositories: %s\n' "$(wc -l < "$CARM_STATE/repos" | tr -d '[:space:]')"
     else
-        printf '[--] CPKG package catalog is not installed\n'
+        printf '[--] no local CPKG repositories configured\n'
     fi
     printf 'Shared libraries: %s\n' "$CARM_LIB_DIR"
     if [[ -d "$CARM_ROOT/.git" ]]; then
@@ -913,7 +1086,8 @@ _doctor() {
     if [[ -f "$CARM_ENV_DIR/asound.conf" ]]; then printf '[ok] CARM ALSA configuration exists\n'; else printf '[--] CARM ALSA configuration not installed\n'; fi
 }
 _self_uninstall() {
-    local uninstaller="$(_repo_dir)/carm-uninstaller.sh"
+    local uninstaller="$CARM_ROOT/carm-uninstaller.sh"
+    [[ -x "$uninstaller" ]] || uninstaller="$(dirname -- "$CARM_SCRIPT")/carm-uninstaller.sh"
     [[ -x "$uninstaller" ]] || _die "CARM uninstaller is missing: $uninstaller"
     exec "$uninstaller"
 }
@@ -925,11 +1099,12 @@ Usage:
   carm                         Show help
   carm -v <command>            Show named steps, progress, and detailed output
   carm <application> [args...] Launch an application in the terminal
-  carm install [name|file|URL] Install a catalog or .cpkg package
+  carm install [name|file|URL] Install a remote, local-repository, or .cpkg package
   carm uninstall [package]     Remove a package; no name: remove CARM and managed apps
   carm run <package> [args...] Run an application in the terminal
   carm list                    List installed applications
   carm search [query]          Search available packages
+  carm repo [list|add|remove]  Manage local CPKG repositories
   carm info <package>          Show package information
   carm update                  Update CARM
   carm update catalog         Compatibility alias for 'carm update'
@@ -951,7 +1126,7 @@ main() {
     fi
     command="${1:-help}"
     case "$command" in
-        install|uninstall|remove|upgrade|rollback|update)
+        install|uninstall|remove|upgrade|rollback|update|repo)
             for arg in "$@"; do
                 case "$arg" in
                     -v|--verbose) CARM_VERBOSE=1; export CARM_VERBOSE ;;
@@ -972,7 +1147,7 @@ main() {
                 fi
                 ;;
             upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@" ;;
-            install|uninstall|remove)
+            install|uninstall|remove|repo)
                 if [[ "$command" != "install" || $# -ge 2 ]]; then
                     _have sudo || _die "sudo is required for this operation"
                     exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@"
@@ -994,6 +1169,7 @@ main() {
             ;;
         list|ls) _list_packages ;;
         search) shift; _search_packages "${1:-}" ;;
+        repo) shift; _manage_repositories "$@" ;;
         info)
             [[ $# -ge 2 ]] || _die "usage: carm info <package>"
             local direct_source=0

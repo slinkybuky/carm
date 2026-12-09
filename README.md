@@ -85,9 +85,10 @@ application exit status.
 
 ## CPKG packages
 
-Official package files are stored in the repository's `catalog/<name>.cpkg`
-and indexed by `catalog/index`. CARM fetches official package definitions
-directly from GitHub when searching for, inspecting, or installing a package.
+Official package files are stored in the repository's `catalog/<name>.cpkg`.
+CARM discovers package names from the catalog filenames on GitHub and fetches
+official package definitions directly when searching for, inspecting, or
+installing a package.
 You can also install from an added local repository, or provide a local file or
 URL:
 

@@ -34,41 +34,56 @@ _remote_cache_init() {
     CARM_REMOTE_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/carm-catalog.XXXXXX")" ||
         _die "could not create temporary package catalog directory"
 }
-_ensure_official_index() {
-    local index="$CARM_REMOTE_CACHE/index" temporary name
-    [[ -s "$index" ]] && return 0
+_ensure_official_revision() {
+    [[ "$CARM_REMOTE_REVISION" =~ ^[0-9a-f]{40}$ ]] && return 0
     [[ "$CARM_GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
         _die "invalid CARM GitHub repository: $CARM_GITHUB_REPO"
     CARM_REMOTE_REVISION="$(_remote_revision main)" ||
         _die "could not contact the official CPKG repository on GitHub"
     [[ "$CARM_REMOTE_REVISION" =~ ^[0-9a-f]{40}$ ]] ||
         _die "could not determine the official CPKG repository revision"
-    temporary="$index.tmp"
+}
+_ensure_official_package_list() {
+    local package_list="$CARM_REMOTE_CACHE/packages"
+    local response="$CARM_REMOTE_CACHE/catalog.json"
+    [[ -f "$package_list" ]] && return 0
+    _ensure_official_revision
     curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 30 \
-        "https://raw.githubusercontent.com/$CARM_GITHUB_REPO/$CARM_REMOTE_REVISION/catalog/index" \
-        -o "$temporary" ||
-        _die "could not download the official CPKG package index"
-    while IFS= read -r name || [[ -n "$name" ]]; do
-        [[ -z "$name" || "$name" == \#* ]] && continue
-        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
-            _die "official CPKG package index contains an invalid entry"
-    done < "$temporary"
-    mv -- "$temporary" "$index"
+        "https://api.github.com/repos/$CARM_GITHUB_REPO/contents/catalog?ref=$CARM_REMOTE_REVISION" \
+        -o "$response" ||
+        _die "could not list official CPKG files on GitHub"
+    sed -nE 's/^[[:space:]]*"name":[[:space:]]*"([A-Za-z0-9][A-Za-z0-9._+-]*)\.cpkg",?$/\1/p' \
+        "$response" > "$package_list.tmp" ||
+        _die "could not parse the official CPKG listing"
+    mv -- "$package_list.tmp" "$package_list"
+    rm -f -- "$response"
 }
 _resolve_package() {
-    local name="$1" repo manifest
+    local name="$1" repo manifest http_status
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
         _die "invalid package name: $name"
     _remote_cache_init
-    _ensure_official_index
-    if grep -Fqx -- "$name" "$CARM_REMOTE_CACHE/index"; then
-        manifest="$CARM_REMOTE_CACHE/$name.cpkg"
-        if [[ ! -s "$manifest" ]]; then
-            curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 30 \
-                "https://raw.githubusercontent.com/$CARM_GITHUB_REPO/$CARM_REMOTE_REVISION/catalog/$name.cpkg" \
-                -o "$manifest" ||
-                _die "could not download official package instructions for $name"
-        fi
+    _ensure_official_revision
+    manifest="$CARM_REMOTE_CACHE/$name.cpkg"
+    if [[ ! -s "$manifest" ]]; then
+        http_status="$(curl --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 30 \
+            --output "$manifest" --write-out '%{http_code}' \
+            "https://raw.githubusercontent.com/$CARM_GITHUB_REPO/$CARM_REMOTE_REVISION/catalog/$name.cpkg")" || {
+            rm -f -- "$manifest"
+            _die "could not contact the official CPKG repository on GitHub"
+        }
+        case "$http_status" in
+            200)
+                [[ -s "$manifest" ]] || _die "official package instructions are empty: $name"
+                ;;
+            404) rm -f -- "$manifest" ;;
+            *)
+                rm -f -- "$manifest"
+                _die "unexpected HTTP status $http_status while looking up official package $name"
+                ;;
+        esac
+    fi
+    if [[ -s "$manifest" ]]; then
         CPKG_RESOLVED_MANIFEST="$manifest"
         CPKG_RESOLVED_REPOSITORY="official"
         return 0
@@ -875,21 +890,21 @@ _search_packages() {
     local query="${1:-}" name description manifest repo
     local -A seen=()
     _remote_cache_init
-    _ensure_official_index
+    _ensure_official_package_list
     while IFS= read -r name || [[ -n "$name" ]]; do
-        [[ -n "$name" && "$name" != \#* ]] || continue
+        [[ -n "$name" ]] || continue
         _resolve_package "$name"
         manifest="$CPKG_RESOLVED_MANIFEST"
         _load_package "$manifest"
         [[ "$PKG_NAME" == "$name" ]] ||
-            _die "$manifest: CPKG_NAME does not match official index entry $name"
+            _die "$manifest: CPKG_NAME does not match official filename $name.cpkg"
         name="$PKG_NAME"
         description="$PKG_DESCRIPTION"
         seen["$name"]=1
         if [[ -z "$query" || "$name $description" == *"$query"* ]]; then
             printf '%-24s %s [official]\n' "$name" "$description"
         fi
-    done < "$CARM_REMOTE_CACHE/index"
+    done < "$CARM_REMOTE_CACHE/packages"
     [[ -f "$CARM_STATE/repos" ]] || return 0
     while IFS= read -r repo || [[ -n "$repo" ]]; do
         [[ -n "$repo" && "$repo" != \#* ]] || continue

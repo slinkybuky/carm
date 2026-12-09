@@ -8,6 +8,7 @@ CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
 CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
 CARM_APP_REPO="${CARM_APP_REPO:-$CARM_ROOT/app-repo}"
 CARM_APPS="${CARM_APPS:-$CARM_ROOT/apps}"
+CARM_LIB_DIR="$CARM_ROOT/lib"
 CARM_STATE="${CARM_STATE:-/var/lib/carm}"
 CARM_BIN_DIR="${CARM_BIN_DIR:-/usr/local/bin}"
 CARM_ENV_DIR="${CARM_ENV_DIR:-$CARM_ROOT/environment}"
@@ -25,66 +26,74 @@ _need_root() {
 }
 _repo_dir() {
     local source
-    if [[ -d "$CARM_REPO/packages" ]]; then
+    if [[ -d "$CARM_REPO/catalog" ]]; then
         printf '%s\n' "$CARM_REPO"
         return
     fi
-    if [[ -d "$CARM_APP_REPO/packages" ]]; then
+    if [[ -d "$CARM_APP_REPO/catalog" ]]; then
         printf '%s\n' "$CARM_APP_REPO"
         return
     fi
     source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-    [[ -d "$source/packages" ]] ||
-        _die "package recipes are not installed; manager commands remain available"
+    [[ -d "$source/catalog" ]] ||
+        _die "JSON package catalog is not installed; manager commands remain available"
     printf '%s\n' "$source"
 }
 _load_package() {
-    local name="$1" manifest package_root global_patches
-    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
+    local name="$1" manifest package_root parsed_file cursor count
+    local -a cpkg_values=()
     package_root="$(_repo_dir)"
-    manifest="$package_root/packages/$name/package.sh"
-    [[ -f "$manifest" ]] || _die "package not found: $name"
-    unset PKG_NAME PKG_VERSION PKG_DESCRIPTION PKG_URL PKG_FILENAME PKG_SHA256
-    unset PKG_TYPE PKG_EXECUTABLE PKG_LAUNCHER_NAME PKG_DESKTOP_NAME PKG_ICON
-    unset PKG_TERMINAL PKG_ENV PKG_INSTALL_COMMANDS PKG_PATCH_COMMANDS PKG_UNINSTALL_COMMANDS
-    unset PKG_INSTALL_STEP_NAMES PKG_PATCH_STEP_NAMES PKG_UNINSTALL_STEP_NAMES
-    unset PKG_ARGS PKG_UPDATE_STRATEGY PKG_CATEGORY PKG_MIME_TYPES PKG_LAUNCHER_NAME
-    unset PKG_APPIMAGE_EXTRACT
-    unset CARM_GLOBAL_PATCH_COMMANDS
-    CARM_GLOBAL_PATCH_COMMANDS=()
-    global_patches="$package_root/packages/global-patches.sh"
-    # Package recipes and shared patches are executable code from the trusted repository.
-    if [[ -f "$global_patches" ]]; then
-        # shellcheck source=/dev/null
-        source "$global_patches"
+    if [[ -f "$name" && "$name" == *.cpkg ]]; then
+        manifest="$name"
+    else
+        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || _die "invalid package name: $name"
+        manifest="$package_root/catalog/$name.cpkg"
     fi
-    declare -p CARM_GLOBAL_PATCH_COMMANDS 2>/dev/null | grep -q '^declare -a ' ||
-        _die "$global_patches: CARM_GLOBAL_PATCH_COMMANDS must be an indexed array"
+    [[ -f "$manifest" ]] || _die "package not found: $name"
+    _have python3 || _die "python3 is required to read .cpkg package files"
+    [[ -f "$package_root/carm-cpkg.py" ]] ||
+        _die "CARM package reader is missing: $package_root/carm-cpkg.py"
+    parsed_file="$(mktemp "${TMPDIR:-/tmp}/carm-cpkg.XXXXXX")" ||
+        _die "could not create temporary package metadata file"
+    if ! python3 "$package_root/carm-cpkg.py" "$manifest" > "$parsed_file"; then
+        rm -f -- "$parsed_file"
+        _die "could not load package metadata: $manifest"
+    fi
+    mapfile -d '' -t cpkg_values < "$parsed_file"
+    rm -f -- "$parsed_file"
+    (( ${#cpkg_values[@]} >= 15 )) || _die "incomplete package metadata: $manifest"
+    PKG_NAME="${cpkg_values[0]}"
+    PKG_VERSION="${cpkg_values[1]}"
+    PKG_DESCRIPTION="${cpkg_values[2]}"
+    PKG_URL="${cpkg_values[3]}"
+    PKG_FILENAME="${cpkg_values[4]}"
+    PKG_TYPE="${cpkg_values[5]}"
+    PKG_EXECUTABLE="${cpkg_values[6]}"
+    PKG_LAUNCHER_NAME="${cpkg_values[7]}"
+    PKG_DESKTOP_NAME="${cpkg_values[8]}"
+    PKG_SHA256="${cpkg_values[9]}"
+    PKG_APPIMAGE_EXTRACT="${cpkg_values[10]}"
+    PKG_TERMINAL="${cpkg_values[11]}"
+    PKG_ICON="${cpkg_values[12]}"
+    PKG_CATEGORY="${cpkg_values[13]}"
+    cursor=14
+    count="${cpkg_values[cursor]}"; cursor=$((cursor + 1))
+    PKG_DEPENDENCIES=("${cpkg_values[@]:cursor:count}"); cursor=$((cursor + count))
+    count="${cpkg_values[cursor]}"; cursor=$((cursor + 1))
+    PKG_PATCH_COMMANDS=("${cpkg_values[@]:cursor:count}"); cursor=$((cursor + count))
+    count="${cpkg_values[cursor]}"; cursor=$((cursor + 1))
+    PKG_UNINSTALL_COMMANDS=("${cpkg_values[@]:cursor:count}"); cursor=$((cursor + count))
+    count="${cpkg_values[cursor]}"; cursor=$((cursor + 1))
+    PKG_ARGS=("${cpkg_values[@]:cursor:count}"); cursor=$((cursor + count))
+    count="${cpkg_values[cursor]}"; cursor=$((cursor + 1))
+    PKG_MIME_TYPES=("${cpkg_values[@]:cursor:count}")
+    PKG_ENV=()
+    PKG_INSTALL_COMMANDS=()
+    PKG_INSTALL_STEP_NAMES=()
+    PKG_SOURCE_PATH="$manifest"
     PACKAGE_DIR="$(dirname -- "$manifest")"
     APP_DIR="${APP_DIR:-}"
     DOWNLOAD_FILE="${DOWNLOAD_FILE:-}"
-    # shellcheck source=/dev/null
-    source "$manifest"
-    [[ "${PKG_NAME:-}" == "$name" ]] || _die "manifest name mismatch: $manifest"
-    [[ -n "${PKG_VERSION:-}" ]] || _die "$name: PKG_VERSION is required"
-    [[ -n "${PKG_URL:-}" ]] || _die "$name: PKG_URL is required"
-    [[ -n "${PKG_FILENAME:-}" ]] || _die "$name: PKG_FILENAME is required"
-    [[ -n "${PKG_EXECUTABLE:-}" ]] || _die "$name: PKG_EXECUTABLE is required"
-    [[ "${PKG_TYPE:-}" == "appimage" || "${PKG_TYPE:-}" == "archive" || "${PKG_TYPE:-}" == "file" ]] ||
-        _die "$name: PKG_TYPE must be appimage, archive, or file"
-    PKG_APPIMAGE_EXTRACT="${PKG_APPIMAGE_EXTRACT:-false}"
-    [[ "$PKG_APPIMAGE_EXTRACT" == true || "$PKG_APPIMAGE_EXTRACT" == false ]] ||
-        _die "$name: PKG_APPIMAGE_EXTRACT must be true or false"
-    [[ "$PKG_APPIMAGE_EXTRACT" != true || "$PKG_TYPE" == appimage ]] ||
-        _die "$name: PKG_APPIMAGE_EXTRACT can only be used with PKG_TYPE=appimage"
-    declare -p PKG_INSTALL_COMMANDS >/dev/null 2>&1 || PKG_INSTALL_COMMANDS=()
-    declare -p PKG_PATCH_COMMANDS >/dev/null 2>&1 || PKG_PATCH_COMMANDS=()
-    declare -p PKG_UNINSTALL_COMMANDS >/dev/null 2>&1 || PKG_UNINSTALL_COMMANDS=()
-    declare -p PKG_ENV >/dev/null 2>&1 || PKG_ENV=()
-    declare -p PKG_ARGS >/dev/null 2>&1 || PKG_ARGS=()
-    PKG_TERMINAL="${PKG_TERMINAL:-false}"
-    PKG_LAUNCHER_NAME="${PKG_LAUNCHER_NAME:-$PKG_NAME}"
-    PKG_UPDATE_STRATEGY="${PKG_UPDATE_STRATEGY:-manifest}"
 }
 _run_commands() {
     local phase="$1" command index=0 total output_file status step_name names_var
@@ -120,27 +129,21 @@ _run_commands() {
                 *) step_name="$phase step $index/$total" ;;
             esac
         fi
-        if [[ "$CARM_VERBOSE" != 1 || "$phase" == install ]]; then
+        if [[ "$CARM_VERBOSE" != 1 ]]; then
             _note "  $step_name..."
         fi
         if [[ "$CARM_VERBOSE" == 1 ]]; then
-            if [[ "$phase" == install ]]; then
+            _run_with_progress "$step_name" env \
                 APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+                CARM_LIB_DIR="$CARM_LIB_DIR" \
                 DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
                 PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
-                bash -Eeuo pipefail -c "$command" ||
-                    _die "$PKG_NAME: $step_name failed"
-            else
-                _run_with_progress "$step_name" env \
-                    APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
-                    DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
-                    PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
-                    bash -Eeuo pipefail -c "$command"
-            fi
+                bash -Eeuo pipefail -c "$command"
         else
             output_file="$(mktemp "${TMPDIR:-/tmp}/carm-command.XXXXXX")" ||
                 _die "could not create temporary command output file"
             if APP_NAME="$PKG_NAME" APP_VERSION="$PKG_VERSION" APP_DIR="$APP_DIR" \
+                CARM_LIB_DIR="$CARM_LIB_DIR" \
                 DOWNLOAD_FILE="${DOWNLOAD_FILE:-}" PACKAGE_DIR="$PACKAGE_DIR" \
                 PKG_FILENAME="$PKG_FILENAME" PKG_EXECUTABLE="$PKG_EXECUTABLE" \
                 bash -Eeuo pipefail -c "$command" >"$output_file" 2>&1; then
@@ -191,6 +194,153 @@ _run_with_progress() {
         rm -f -- "$output_file"
         _die "$label failed (exit $status)"
     fi
+}
+_read_deb_bytes() {
+    local source="$1" offset="$2" length="$3" destination="$4"
+    local block_size=4096 block_offset block_remainder block_count chunk suffix actual
+    block_offset=$((offset / block_size))
+    block_remainder=$((offset % block_size))
+    block_count=$(((block_remainder + length + block_size - 1) / block_size))
+    chunk="$destination.chunk"
+    suffix="$destination.suffix"
+    dd if="$source" of="$chunk" bs="$block_size" skip="$block_offset" count="$block_count" 2>/dev/null ||
+        _die "could not read Debian package archive"
+    tail -c "+$((block_remainder + 1))" "$chunk" > "$suffix" ||
+        _die "could not read Debian package archive"
+    head -c "$length" "$suffix" > "$destination" ||
+        _die "could not read Debian package archive"
+    rm -f -- "$chunk" "$suffix"
+    actual="$(wc -c < "$destination")"
+    actual="${actual//[[:space:]]/}"
+    [[ "$actual" == "$length" ]] || _die "truncated Debian package archive"
+}
+_extract_deb_package() {
+    local deb="$1" destination="$2" temp_dir="$3" offset=8 header_file header
+    local member_name member_size data_member=""
+    mkdir -p "$destination"
+    if _have dpkg-deb; then
+        _run_with_progress "Extracting Debian package" dpkg-deb -x "$deb" "$destination"
+        return
+    fi
+    _have dd || _die "dpkg-deb or dd is required to extract Debian packages"
+    while :; do
+        header_file="$temp_dir/.ar-header"
+        _read_deb_bytes "$deb" "$offset" 58 "$header_file"
+        header="$(cat -- "$header_file")"
+        rm -f -- "$header_file"
+        member_name="${header:0:16}"
+        member_name="${member_name%% *}"
+        member_name="${member_name%/}"
+        member_size="${header:48:10}"
+        member_size="${member_size// /}"
+        [[ "$member_size" =~ ^[0-9]+$ ]] || break
+        if [[ "$member_name" =~ ^data\.tar\.(xz|zst|gz|bz2)$ ]]; then
+            data_member="$member_name"
+            _read_deb_bytes "$deb" "$((offset + 60))" "$member_size" "$temp_dir/$data_member"
+            break
+        fi
+        offset=$((offset + 60 + member_size + member_size % 2))
+    done
+    [[ -n "$data_member" ]] || _die "Debian package has no supported data archive"
+    case "$data_member" in
+        data.tar.xz) _run_with_progress "Extracting Debian package" tar -xJf "$temp_dir/$data_member" -C "$destination" ;;
+        data.tar.zst) _run_with_progress "Extracting Debian package" tar --zstd -xf "$temp_dir/$data_member" -C "$destination" ;;
+        data.tar.gz) _run_with_progress "Extracting Debian package" tar -xzf "$temp_dir/$data_member" -C "$destination" ;;
+        data.tar.bz2) _run_with_progress "Extracting Debian package" tar -xjf "$temp_dir/$data_member" -C "$destination" ;;
+    esac
+}
+_install_debian_dependency() {
+    local package="$1" arch package_page deb_path expected_sha deb stage extracted lib_dir library lib_root found=0
+    [[ "$package" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || _die "invalid Debian dependency name: $package"
+    case "$(uname -m)" in
+        x86_64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        armv7l|armv8l) arch=armhf ;;
+        i386|i486|i586|i686) arch=i386 ;;
+        ppc64le) arch=ppc64el ;;
+        riscv64|s390x) arch="$(uname -m)" ;;
+        *) _die "unsupported architecture for Debian dependencies: $(uname -m)" ;;
+    esac
+    _have curl || _die "curl is required to download Debian dependencies"
+    _have sha256sum || _die "sha256sum is required to verify Debian dependencies"
+    if [[ "$package" == libicu ]]; then
+        package_page="$(mktemp "${TMPDIR:-/tmp}/carm-icu.XXXXXX")" ||
+            _die "could not create temporary Debian ICU metadata file"
+        curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+            "https://packages.debian.org/stable/$arch/libicu-dev" -o "$package_page" ||
+            _die "could not find the Debian ICU runtime package"
+        package="$(grep -Eo "href=\"/[^\"]+/$arch/libicu[0-9]+\"" "$package_page" |
+            head -n 1 | sed -E "s|.*/(libicu[0-9]+)\"|\\1|")"
+        rm -f -- "$package_page"
+        [[ "$package" =~ ^libicu[0-9]+$ ]] ||
+            _die "could not determine the current Debian ICU runtime package"
+        _detail "Resolved ICU runtime to $package."
+    fi
+    package_page="$(mktemp "${TMPDIR:-/tmp}/carm-debian.XXXXXX")" ||
+        _die "could not create temporary Debian metadata file"
+    curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+        "https://packages.debian.org/stable/$arch/$package/download" -o "$package_page" ||
+        _die "could not retrieve Debian metadata for $package"
+    if ! deb_path="$(grep -Eo "pool/main/[^\" ]+\\.deb" "$package_page" | head -n 1)"; then
+        rm -f -- "$package_page"
+        _die "could not find the Debian package download for $package ($arch)"
+    fi
+    if ! expected_sha="$(grep -Eo "[[:xdigit:]]{64}" "$package_page" | head -n 1)"; then
+        rm -f -- "$package_page"
+        _die "could not find Debian's SHA-256 for $package"
+    fi
+    rm -f -- "$package_page"
+    [[ "$expected_sha" =~ ^[[:xdigit:]]{64}$ ]] || _die "invalid Debian SHA-256 for $package"
+    local store_parent="$CARM_LIB_DIR/$arch/$package"
+    local store_dir="$store_parent/$expected_sha"
+    if [[ -d "$store_dir" ]]; then
+        [[ -n "$(find "$store_dir" \( -type f -o -type l \) -name "*.so*" -print -quit)" ]] ||
+            _die "shared dependency cache is incomplete: $package"
+        _note "Using shared dependency $package (already cached)."
+        CARM_RESOLVED_LIB_DIR="$store_dir"
+        return 0
+    fi
+
+    _note "Downloading shared dependency $package..."
+    mkdir -p "$store_parent"
+    stage="$(mktemp -d "$store_parent/.staging.XXXXXX")" ||
+        _die "could not create shared dependency staging directory"
+    deb="$stage/package.deb"
+    if [[ "$CARM_VERBOSE" == 1 ]]; then
+        curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar \
+            "https://deb.debian.org/debian/$deb_path" -o "$deb" ||
+            _die "failed to download Debian dependency $package"
+    else
+        curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+            "https://deb.debian.org/debian/$deb_path" -o "$deb" ||
+            _die "failed to download Debian dependency $package"
+    fi
+    _note "Verifying shared dependency $package..."
+    [[ "$(sha256sum "$deb" | awk '{print $1}')" == "$expected_sha" ]] ||
+        _die "Debian dependency checksum mismatch: $package"
+    extracted="$stage/extracted"
+    _extract_deb_package "$deb" "$extracted" "$stage"
+    lib_dir="$stage/lib"
+    mkdir -p "$lib_dir"
+    for lib_root in "$extracted/lib" "$extracted/usr/lib"; do
+        [[ -d "$lib_root" ]] || continue
+        while IFS= read -r -d "" library; do
+            cp -a -- "$library" "$lib_dir/"
+            found=1
+        done < <(find "$lib_root" \( -type f -o -type l \) -name "*.so*" -print0 2>/dev/null)
+    done
+    (( found == 1 )) || _die "Debian dependency contains no shared libraries: $package"
+    chmod 0755 "$lib_dir"
+    rm -rf -- "$deb" "$extracted"
+    rm -f -- "$stage"/data.tar.*
+    if [[ -d "$store_dir" ]]; then
+        rm -rf -- "$stage"
+    else
+        mv "$lib_dir" "$store_dir"
+        rmdir "$stage"
+    fi
+    CARM_RESOLVED_LIB_DIR="$store_dir"
+    _note "Cached shared dependency $package."
 }
 _remote_revision() {
     local branch="$1" response
@@ -321,24 +471,75 @@ _auto_update_check() {
 }
 
 _install_package() {
-    local name="$1" stage download_dir final_dir old_link manifest_hash package_dir package_root
-    local base="$CARM_APPS/$1"
+    local request="$1" name expected_name="" stage="" download_dir="" final_dir old_link manifest_hash base
+    local package_dir package_root manifest_source manifest_download="" direct_source=0
+    local answer dependency library_path library_paths=""
+    local -a resolved_lib_dirs=()
     _need_root
-    _load_package "$name"
-    mkdir -p "$base/versions" "$CARM_STATE/tmp"
+    mkdir -p "$CARM_STATE/tmp" "$CARM_LIB_DIR"
+    package_root="$(_repo_dir)"
+    if [[ "$request" =~ ^https?://[^[:space:]]+\.cpkg([?#][^[:space:]]*)?$ ]]; then
+        manifest_download="$(mktemp "$CARM_STATE/tmp/manifest.XXXXXX.cpkg")" ||
+            _die "could not create temporary .cpkg file"
+        _note "Downloading package instructions..."
+        if [[ "$CARM_VERBOSE" == 1 ]]; then
+            curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar \
+                "$request" -o "$manifest_download" ||
+                { rm -f -- "$manifest_download"; _die "could not download package instructions"; }
+        else
+            curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+                "$request" -o "$manifest_download" ||
+                { rm -f -- "$manifest_download"; _die "could not download package instructions"; }
+        fi
+        manifest_source="$manifest_download"
+        direct_source=1
+    elif [[ -f "$request" && "$request" == *.cpkg ]]; then
+        manifest_source="$(cd -- "$(dirname -- "$request")" && pwd -P)/$(basename -- "$request")"
+        direct_source=1
+    elif [[ "$request" == *.cpkg && "$request" != */* ]]; then
+        name="${request%.cpkg}"
+        expected_name="$name"
+        manifest_source="$package_root/catalog/$name.cpkg"
+    else
+        name="$request"
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || _die "invalid package name or .cpkg path: $request"
+        expected_name="$name"
+        manifest_source="$package_root/catalog/$name.cpkg"
+    fi
+    cleanup_install() {
+        rm -rf -- "${stage:-}" "${download_dir:-}"
+        [[ -z "$manifest_download" ]] || rm -f -- "$manifest_download"
+    }
+    trap cleanup_install EXIT
+    _load_package "$manifest_source"
+    name="$PKG_NAME"
+    [[ -z "$expected_name" || "$name" == "$expected_name" ]] ||
+        _die "catalog file name does not match package name: $manifest_source"
+    [[ -z "${name:-}" ]] && _die "package name is missing from .cpkg"
+    if [[ "$direct_source" == 1 &&
+          ( ${#PKG_PATCH_COMMANDS[@]} -gt 0 || ${#PKG_UNINSTALL_COMMANDS[@]} -gt 0 ) ]]; then
+        _warn "This direct .cpkg file contains shell commands that will run with CARM's privileges:"
+        for dependency in "${!PKG_PATCH_COMMANDS[@]}"; do
+            printf '  [patch %s] %s\n' "$((dependency + 1))" "${PKG_PATCH_COMMANDS[dependency]}"
+        done
+        for dependency in "${!PKG_UNINSTALL_COMMANDS[@]}"; do
+            printf '  [uninstall %s] %s\n' "$((dependency + 1))" "${PKG_UNINSTALL_COMMANDS[dependency]}"
+        done
+        [[ -t 0 ]] || _die "cannot run untrusted package shell commands without interactive confirmation"
+        read -r -p "Continue installing $name and run the listed shell commands? [y/N] " answer ||
+            _die "patch command confirmation was not received"
+        case "${answer,,}" in
+            y|yes) ;;
+            *) _die "installation cancelled" ;;
+        esac
+    fi
+    base="$CARM_APPS/$name"
+    mkdir -p "$base/versions"
     chmod 0755 "$CARM_APPS" "$base" "$base/versions" ||
         _die "$name: could not make application directories accessible"
-    package_root="$(_repo_dir)"
-    package_dir="$package_root/packages/$name"
+    package_dir="$(dirname -- "$manifest_source")"
     PACKAGE_DIR="$package_dir"
-    manifest_hash="$(
-        {
-            find "$package_dir" -type f -print0 | sort -z | xargs -0 sha256sum
-            if [[ -f "$package_root/packages/global-patches.sh" ]]; then
-                sha256sum "$package_root/packages/global-patches.sh"
-            fi
-        } | sha256sum | awk '{print $1}'
-    )"
+    manifest_hash="$(_hash_file "$manifest_source")"
     final_dir="$base/versions/${PKG_VERSION}-r${manifest_hash:0:10}"
     if [[ -d "$final_dir" ]]; then
         chmod 0755 "$final_dir" ||
@@ -354,6 +555,8 @@ _install_package() {
         _install_launcher "$name" "$PKG_LAUNCHER_NAME"
         _write_desktop_entry "$name" "$final_dir"
         _note "$name $PKG_VERSION is already downloaded; activated it."
+        rm -f -- "$manifest_download"
+        trap - EXIT
         return 0
     fi
     stage="$(mktemp -d "$base/versions/.staging.XXXXXX")"
@@ -361,8 +564,6 @@ _install_package() {
     APP_DIR="$stage"
     DOWNLOAD_FILE="$download_dir/$PKG_FILENAME"
     export PACKAGE_DIR
-    cleanup_install() { rm -rf -- "${stage:-}" "${download_dir:-}"; }
-    trap cleanup_install EXIT
     _note "Preparing $PKG_NAME $PKG_VERSION..."
     _have curl || _die "curl is required"
     _note "Downloading $name..."
@@ -414,8 +615,16 @@ _install_package() {
     esac
     _note "Running install commands for $name..."
     _run_commands "install" "${PKG_INSTALL_COMMANDS[@]}"
+    if (( ${#PKG_DEPENDENCIES[@]} > 0 )); then
+        _note "Resolving shared libraries..."
+        for dependency in "${PKG_DEPENDENCIES[@]}"; do
+            _install_debian_dependency "$dependency"
+            resolved_lib_dirs+=("$CARM_RESOLVED_LIB_DIR")
+        done
+    fi
+    printf '%s\n' "${resolved_lib_dirs[@]}" > "$stage/.carm-libraries"
+    cp -- "$manifest_source" "$stage/.cpkg"
     _note "Patching package for ChromeOS..."
-    _run_commands "global patch" "${CARM_GLOBAL_PATCH_COMMANDS[@]}"
     _run_commands "patch" "${PKG_PATCH_COMMANDS[@]}"
     _note "Checking installed files..."
     if [[ -n "${PKG_ICON:-}" && -f "$package_dir/$PKG_ICON" ]]; then
@@ -443,16 +652,21 @@ _install_package() {
         "$(cat "$(_repo_dir)/.carm-revision" 2>/dev/null || printf unknown)" \
         > "$CARM_STATE/installed/$name"
     _note "Installed $name $PKG_VERSION."
-    rm -rf "$download_dir"
+    rm -rf -- "$download_dir"
+    rm -f -- "$manifest_download"
     trap - EXIT
 }
 _remove_package() {
     local name="$1" base="$CARM_APPS/$1" current launcher target_home
     _need_root
     [[ -d "$base" ]] || _die "application is not installed: $name"
-    _load_package "$name"
     current="$(readlink -f "$base/current" 2>/dev/null || true)"
     if [[ -n "$current" && -d "$current" ]]; then
+        if [[ -f "$current/.cpkg" ]]; then
+            _load_package "$current/.cpkg"
+        else
+            _load_package "$name"
+        fi
         APP_DIR="$current" DOWNLOAD_FILE=""
         _run_commands "uninstall" "${PKG_UNINSTALL_COMMANDS[@]}"
     fi
@@ -468,17 +682,30 @@ _remove_package() {
 }
 _launch_package() {
     local mode="$1" name="$2"; shift 2
-    local base="$CARM_APPS/$name" current executable arg
+    local base="$CARM_APPS/$name" current executable arg library_dir library_path=""
     [[ -L "$base/current" || -d "$base/current" ]] || _die "application is not installed: $name"
     current="$(readlink -f "$base/current")"
     APP_DIR="$current"
-    _load_package "$name"
+    if [[ -f "$current/.cpkg" ]]; then
+        _load_package "$current/.cpkg"
+    else
+        _load_package "$name"
+        [[ ! -d "$current/lib" ]] ||
+            library_path="$current/lib"
+    fi
     executable="$current/$PKG_EXECUTABLE"
     [[ -x "$executable" ]] || _die "$name: executable is missing or not executable"
-    # CARM's managed environment is loaded first; valid ChromeOS session values win.
-    for entry in "${PKG_ENV[@]}"; do
-        export "$entry"
-    done
+    export CARM_LIB_DIR
+    if [[ -f "$current/.carm-libraries" ]]; then
+        while IFS= read -r library_dir; do
+            [[ -n "$library_dir" ]] || continue
+            [[ -d "$library_dir" ]] || _die "$name: shared library directory is missing: $library_dir"
+            library_path="${library_path:+$library_path:}$library_dir"
+        done < "$current/.carm-libraries"
+    fi
+    if [[ -n "$library_path" ]]; then
+        export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
     if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
         export APPDIR="$current/squashfs-root"
     fi
@@ -506,15 +733,16 @@ _list_packages() {
 }
 _search_packages() {
     local query="${1:-}" dir name description
-    if [[ ! -d "$CARM_APP_REPO/packages" && ! -d "$CARM_REPO/packages" &&
-          ! -d "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/packages" ]]; then
-        _note "Package recipes are not installed; manager commands remain available."
+    if [[ ! -d "$CARM_APP_REPO/catalog" && ! -d "$CARM_REPO/catalog" &&
+          ! -d "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/catalog" ]]; then
+        _note "JSON package catalog is not installed; manager commands remain available."
         return 0
     fi
-    for dir in "$(_repo_dir)"/packages/*; do
-        [[ -f "$dir/package.sh" ]] || continue
-        name="$(basename "$dir")"
-        description="$(grep -m1 '^PKG_DESCRIPTION=' "$dir/package.sh" | cut -d= -f2- | tr -d "\"'")"
+    for dir in "$(_repo_dir)"/catalog/*.cpkg; do
+        [[ -f "$dir" ]] || continue
+        _load_package "$dir"
+        name="$PKG_NAME"
+        description="$PKG_DESCRIPTION"
         if [[ -z "$query" || "$name $description" == *"$query"* ]]; then
             printf '%-24s %s\n' "$name" "$description"
         fi
@@ -548,8 +776,8 @@ _update_repo() {
         _die "failed to download or extract the $label snapshot"
     }
     [[ -f "$stage/carm" && -f "$stage/carm-uninstaller.sh" &&
-       -d "$stage/packages" && -f "$stage/environment/environment.sh" &&
-       -f "$stage/environment/asound.conf" ]] || {
+       -d "$stage/catalog" && -f "$stage/carm-cpkg.py" &&
+       -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
         rm -rf -- "$stage" "$backup_root"
         _die "downloaded CARM snapshot is incomplete"
     }
@@ -611,7 +839,7 @@ _update_repo() {
     _note "$label updated."
 }
 _upgrade_packages() {
-    local name
+    local name package_name current_manifest catalog_manifest
     if [[ $# -gt 0 ]]; then
         _install_package "$1"
         return
@@ -620,7 +848,16 @@ _upgrade_packages() {
     shopt -s nullglob
     for name in "$CARM_APPS"/*; do
         [[ -L "$name/current" ]] || continue
-        _install_package "$(basename "$name")"
+        package_name="$(basename "$name")"
+        catalog_manifest="$(_repo_dir)/catalog/$package_name.cpkg"
+        if [[ -f "$catalog_manifest" ]]; then
+            _install_package "$package_name"
+        else
+            current_manifest="$(readlink -f "$name/current")/.cpkg"
+            [[ -f "$current_manifest" ]] ||
+                _die "$package_name: cannot upgrade; installed .cpkg manifest is missing"
+            _install_package "$current_manifest"
+        fi
     done
 }
 _rollback_package() {
@@ -632,7 +869,11 @@ _rollback_package() {
     [[ -n "$previous" ]] || _die "no previous version available for $name"
     ln -sfn "versions/$(basename "$previous")" "$base/current.new"
     mv -Tf "$base/current.new" "$base/current"
-    _load_package "$name"
+    if [[ -f "$previous/.cpkg" ]]; then
+        _load_package "$previous/.cpkg"
+    else
+        _load_package "$name"
+    fi
     _install_launcher "$name" "$PKG_LAUNCHER_NAME"
     _write_desktop_entry "$name" "$previous"
     _note "Rolled back $name to $(basename "$previous")."
@@ -642,16 +883,22 @@ _doctor() {
     printf 'CARM snapshot: %s\n' "$CARM_REPO"
     printf 'Apps:       %s\n' "$CARM_APPS"
     printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
-    for tool in curl tar sha256sum; do
+    for tool in curl tar sha256sum python3; do
         if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
     done
-    if [[ -d "$CARM_REPO/packages" ]]; then
-        printf '[ok] package recipes are included in the main snapshot\n'
-    elif [[ -d "$CARM_APP_REPO/packages" ]]; then
-        printf '[--] legacy catalog snapshot exists; run carm update to move recipes into the main snapshot\n'
+    if _have dpkg-deb || { _have dd && _have head && _have tail; }; then
+        printf '[ok] Debian package extractor\n'
     else
-        printf '[--] package recipes are not installed\n'
+        printf '[missing] dpkg-deb or dd/head/tail is required for shared libraries\n'
     fi
+    if [[ -d "$CARM_REPO/catalog" ]]; then
+        printf '[ok] JSON package catalog is included in the main snapshot\n'
+    elif [[ -d "$CARM_APP_REPO/catalog" ]]; then
+        printf '[--] package catalog exists in the legacy snapshot; run carm update\n'
+    else
+        printf '[--] JSON package catalog is not installed\n'
+    fi
+    printf 'Shared libraries: %s\n' "$CARM_LIB_DIR"
     if [[ -f "$CARM_REPO/.carm-revision" ]]; then printf '[ok] manager snapshot revision %s\n' "$(cat "$CARM_REPO/.carm-revision")"; else printf '[missing] manager snapshot revision is missing\n'; fi
     for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
         if [[ -n "${!var:-}" ]]; then printf '[ok] %s=%s\n' "$var" "${!var}"; else printf '[--] %s is unset\n' "$var"; fi
@@ -671,7 +918,7 @@ Usage:
   carm                         Show help
   carm -v <command>            Show named steps, progress, and detailed output
   carm <application> [args...] Launch an application in the terminal
-  carm install [package]       Install a package (no name: show available packages)
+  carm install [name|file|URL] Install a catalog or .cpkg package
   carm uninstall [package]     Remove a package; no name: remove CARM and managed apps
   carm run <package> [args...] Run an application in the terminal
   carm list                    List installed applications

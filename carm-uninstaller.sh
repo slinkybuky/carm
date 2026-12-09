@@ -3,6 +3,7 @@ set -Eeuo pipefail
 BASE="${CARM_ROOT:-/usr/local/share/carm}"
 BIN="${CARM_BIN_DIR:-/usr/local/bin}"
 APPS="${CARM_APPS:-$BASE/apps}"
+LIB_DIR="$BASE/lib"
 STATE="${CARM_STATE:-/var/lib/carm}"
 LOCK="${CARM_LOCK:-$STATE/update.lock}"
 
@@ -10,7 +11,7 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     printf 'Run this command with root privileges.\n' >&2
     exit 1
 fi
-for path in "$BASE" "$APPS" "$STATE"; do
+for path in "$BASE" "$APPS" "$LIB_DIR" "$STATE"; do
     if [[ -z "$path" || "$path" == "/" ]]; then
         printf 'Refusing to remove files from an unsafe CARM path: %s\n' "$path" >&2
         exit 1
@@ -43,7 +44,7 @@ if [[ -n "${SUDO_USER:-}" ]]; then
     fi
 fi
 rm -f "$BIN/carm"
-rm -rf "$BASE/repo" "$BASE/app-repo" "$BASE/environment"
+rm -rf "$BASE/repo" "$BASE/app-repo" "$BASE/environment" "$LIB_DIR"
 rm -f "$BASE/carm-uninstaller.sh"
 rm -rf "$STATE/cache" "$STATE/installed" "$STATE/tmp"
 rm -f "$LOCK"

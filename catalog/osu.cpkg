@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "name": "osu",
+  "version": "2026.1117.0-lazer",
+  "description": "osu! rhythm game",
+  "download_url": "https://github.com/ppy/osu/releases/latest/download/osu.AppImage",
+  "filename": "osu.AppImage",
+  "type": "appimage",
+  "executable": "squashfs-root/AppRun",
+  "launcher_name": "osu",
+  "desktop_name": "osu!",
+  "category": "Game",
+  "extract_appimage": true,
+  "dependencies": [
+    "libstdc++6",
+    "libicu"
+  ],
+  "patch_commands": []
+}

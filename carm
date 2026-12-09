@@ -5,9 +5,8 @@ set -Eeuo pipefail
 CARM_VERSION="0.1.0"
 CARM_JQ_VERSION="1.8.2"
 CARM_GITHUB_REPO="${CARM_GITHUB_REPO:-slinkybuky/carm}"
-CARM_ROOT="${CARM_ROOT:-/usr/local/share/carm}"
-CARM_REPO="${CARM_REPO:-$CARM_ROOT/repo}"
-CARM_APP_REPO="${CARM_APP_REPO:-$CARM_ROOT/app-repo}"
+CARM_SCRIPT="$(readlink -f -- "${BASH_SOURCE[0]}")"
+CARM_ROOT="${CARM_ROOT:-$(dirname -- "$CARM_SCRIPT")}"
 CARM_APPS="${CARM_APPS:-$CARM_ROOT/apps}"
 CARM_LIB_DIR="$CARM_ROOT/lib"
 CARM_STATE="${CARM_STATE:-/var/lib/carm}"
@@ -177,19 +176,13 @@ if type != "object" then fail("top level must be an object") else . end
 JQ
 }
 _repo_dir() {
-    local source
-    if [[ -d "$CARM_REPO/catalog" ]]; then
-        printf '%s\n' "$CARM_REPO"
+    if [[ -d "$CARM_ROOT/catalog" ]]; then
+        printf '%s\n' "$CARM_ROOT"
         return
     fi
-    if [[ -d "$CARM_APP_REPO/catalog" ]]; then
-        printf '%s\n' "$CARM_APP_REPO"
-        return
-    fi
-    source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-    [[ -d "$source/catalog" ]] ||
+    [[ -d "$(dirname -- "$CARM_SCRIPT")/catalog" ]] ||
         _die "JSON package catalog is not installed; manager commands remain available"
-    printf '%s\n' "$source"
+    dirname -- "$CARM_SCRIPT"
 }
 _load_package() {
     local name="$1" manifest package_root parsed_file cursor count jq_bin
@@ -502,7 +495,8 @@ _tree_hash() {
     local directory="$1"
     (
         cd "$directory"
-        find . -type f ! -name .carm-revision ! -name .carm-tree-hash -print0 |
+        find . \( -path './apps' -o -path './lib' -o -path './tools' -o -path './.git' \) \
+            -prune -o -type f ! -name .carm-revision ! -name .carm-tree-hash -print0 |
             sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
     )
 }
@@ -523,23 +517,6 @@ _download_branch() {
     rm -f -- "$archive"
     printf '%s\n' "$revision" > "$destination/.carm-revision"
     _tree_hash "$destination" > "$destination/.carm-tree-hash" || return 1
-}
-_stage_manager_command() {
-    local source="$1" target="$CARM_BIN_DIR/carm" staged="$2"
-    [[ -f "$source" ]] || { _warn "updated CARM command is missing: $source"; return 1; }
-    mkdir -p "$CARM_BIN_DIR"
-    if [[ -e "$target" || -L "$target" ]] &&
-       ! { [[ -L "$target" && "$(readlink "$target")" == "$CARM_REPO/carm" ]] ||
-           grep -q '^# CARM managed command$' "$target" 2>/dev/null; }; then
-        _warn "refusing to overwrite an unrelated command: $target"
-        return 1
-    fi
-    if ! cp -- "$source" "$staged"; then
-        rm -f -- "$staged"
-        _warn "could not stage the updated CARM command"
-        return 1
-    fi
-    chmod 0755 "$staged"
 }
 _target_home() {
     local user="${SUDO_USER:-}"
@@ -603,8 +580,12 @@ _auto_update_check() {
         printf '%s\n' "$now" > "$cache_dir/last-check" 2>/dev/null || true
 
         local local_head remote_head answer command_path
-        [[ -d "$CARM_REPO" ]] || exit 0
-        local_head="$(cat "$CARM_REPO/.carm-revision" 2>/dev/null || true)"
+        [[ -d "$CARM_ROOT" ]] || exit 0
+        if [[ -d "$CARM_ROOT/.git" ]]; then
+            local_head="$(git -C "$CARM_ROOT" rev-parse HEAD 2>/dev/null || true)"
+        else
+            local_head="$(cat "$CARM_ROOT/.carm-revision" 2>/dev/null || true)"
+        fi
         remote_head="$(_remote_revision main)" || exit 0
         [[ "$remote_head" =~ ^[0-9a-f]{40}$ && "$local_head" != "$remote_head" ]] || exit 0
         [[ -t 0 && -t 1 ]] || exit 0
@@ -612,7 +593,9 @@ _auto_update_check() {
         read -r -p "Update CARM now? [Y/n] " answer || exit 0
         case "${answer,,}" in n|no) exit 0 ;; esac
         if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-            _update_repo "$CARM_REPO" "CARM" || true
+            _update_repo "$CARM_ROOT" "CARM" || true
+        elif [[ -d "$CARM_ROOT/.git" ]]; then
+            _update_repo "$CARM_ROOT" "CARM" || true
         elif _have sudo; then
             command_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
             sudo -E "$command_path" update || true
@@ -883,8 +866,8 @@ _list_packages() {
 }
 _search_packages() {
     local query="${1:-}" dir name description
-    if [[ ! -d "$CARM_APP_REPO/catalog" && ! -d "$CARM_REPO/catalog" &&
-          ! -d "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/catalog" ]]; then
+    if [[ ! -d "$CARM_ROOT/catalog" &&
+          ! -d "$(dirname -- "$CARM_SCRIPT")/catalog" ]]; then
         _note "JSON package catalog is not installed; manager commands remain available."
         return 0
     fi
@@ -899,18 +882,22 @@ _search_packages() {
     done
 }
 _update_repo() {
-    _need_root
-    local repo="${1:-$CARM_REPO}" label="${2:-CARM}"
-    local stage backup_root current_hash expected_hash revision env_stage command_stage
-    local had_environment=0
+    local repo="${1:-$CARM_ROOT}" label="${2:-CARM}"
+    local stage current_hash expected_hash revision
     [[ -d "$repo" ]] || _die "$label installation is missing: $repo"
+    if [[ -d "$repo/.git" ]]; then
+        _have git || _die "git is required to update this checkout"
+        git -C "$repo" pull --ff-only origin main ||
+            _die "could not fast-forward the CARM checkout"
+        _note "$label updated."
+        return 0
+    fi
+    _need_root
     expected_hash="$(cat "$repo/.carm-tree-hash" 2>/dev/null)" ||
-        _die "$label installation has no snapshot metadata; reinstall CARM to enable updates"
+        _die "$label installation has no update metadata; reinstall CARM to enable updates"
     current_hash="$(_tree_hash "$repo")"
     [[ "$current_hash" == "$expected_hash" ]] ||
         _die "$label files have local changes; refusing to replace them"
-    chmod 0755 "$repo" ||
-        _die "could not make the installed $label snapshot readable"
     revision="$(_remote_revision main)" ||
         _die "could not retrieve the $label revision; check GitHub access and whether the main branch exists"
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || _die "could not determine the latest $label revision"
@@ -918,74 +905,25 @@ _update_repo() {
         _note "$label is already up to date."
         return 0
     }
-    stage="$(mktemp -d "$CARM_ROOT/.update.XXXXXX")"
-    backup_root="$(mktemp -d "$CARM_ROOT/.update-backup.XXXXXX")"
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/carm-update.XXXXXX")"
     _download_branch main "$stage" "$revision" || {
         rm -rf -- "$stage"
-        rm -rf -- "$backup_root"
-        _die "failed to download or extract the $label snapshot"
+        _die "failed to download or extract the $label files"
     }
     [[ -f "$stage/carm" && -f "$stage/carm-uninstaller.sh" &&
-       -d "$stage/catalog" &&
+       -d "$stage/catalog" && -d "$stage/environment" &&
        -f "$stage/environment/environment.sh" && -f "$stage/environment/asound.conf" ]] || {
-        rm -rf -- "$stage" "$backup_root"
-        _die "downloaded CARM snapshot is incomplete"
+        rm -rf -- "$stage"
+        _die "downloaded CARM files are incomplete"
     }
-    chmod 0755 "$stage" || {
-        rm -rf -- "$stage" "$backup_root"
-        _die "could not make the downloaded $label snapshot readable"
+    cp -a "$stage/." "$repo/" || {
+        rm -rf -- "$stage"
+        _die "could not copy the updated $label files into place"
     }
-    env_stage="$backup_root/environment.new"
-    mkdir "$env_stage"
-    cp "$stage/environment/environment.sh" "$stage/environment/asound.conf" "$env_stage/"
-    chmod 0644 "$env_stage/"*
-    mkdir -p "$CARM_BIN_DIR"
-    command_stage="$(mktemp "$CARM_BIN_DIR/.carm.XXXXXX")"
-    if ! _stage_manager_command "$stage/carm" "$command_stage"; then
-        rm -rf -- "$stage" "$backup_root"
-        rm -f -- "$command_stage"
-        _die "could not prepare the updated CARM command"
-    fi
-    mv "$repo" "$backup_root/snapshot" || {
-        [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
-        rm -rf -- "$stage" "$backup_root"
-        _die "could not stage existing $label files"
-    }
-    if [[ -e "$CARM_ENV_DIR" || -L "$CARM_ENV_DIR" ]]; then
-        if ! mv "$CARM_ENV_DIR" "$backup_root/environment"; then
-            mv "$backup_root/snapshot" "$repo"
-            [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
-            rm -rf -- "$stage" "$backup_root"
-            _die "could not stage the existing CARM environment"
-        fi
-        had_environment=1
-    fi
-    if ! mv "$stage" "$repo"; then
-        mv "$backup_root/snapshot" "$repo"
-        if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
-        [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
-        rm -rf -- "$stage" "$backup_root"
-        _die "could not activate the new $label snapshot; restored the previous files"
-    fi
-    chmod 0755 "$repo/carm"
-    mkdir -p "$(dirname -- "$CARM_ENV_DIR")"
-    if ! mv "$env_stage" "$CARM_ENV_DIR"; then
-        rm -rf -- "$repo"
-        mv "$backup_root/snapshot" "$repo"
-        if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
-        [[ -n "${command_stage:-}" ]] && rm -f -- "$command_stage"
-        rm -rf -- "$backup_root"
-        _die "could not activate the new CARM environment; restored the previous files"
-    fi
-    if ! mv -f -- "$command_stage" "$CARM_BIN_DIR/carm"; then
-        rm -f -- "$command_stage"
-        rm -rf -- "$repo" "$CARM_ENV_DIR"
-        mv "$backup_root/snapshot" "$repo"
-        if (( had_environment )); then mv "$backup_root/environment" "$CARM_ENV_DIR"; fi
-        rm -rf -- "$backup_root"
-        _die "could not install the new CARM command; restored the previous version"
-    fi
-    rm -rf -- "$backup_root"
+    chmod 0755 "$repo/carm" "$repo/carm-installer.sh" "$repo/carm-uninstaller.sh"
+    rm -f -- "$repo/carm-cpkg.py"
+    rm -rf -- "$repo/repo" "$repo/app-repo" "$repo/packages"
+    rm -rf -- "$stage"
     _note "$label updated."
 }
 _upgrade_packages() {
@@ -1030,7 +968,7 @@ _rollback_package() {
 }
 _doctor() {
     printf 'CARM %s\n' "$CARM_VERSION"
-    printf 'CARM snapshot: %s\n' "$CARM_REPO"
+    printf 'CARM directory: %s\n' "$CARM_ROOT"
     printf 'Apps:       %s\n' "$CARM_APPS"
     printf 'User:       %s (%s)\n' "$(id -un)" "$(id -u)"
     for tool in curl tar sha256sum; do
@@ -1046,22 +984,26 @@ _doctor() {
     else
         printf '[missing] dpkg-deb or dd/head/tail is required for shared libraries\n'
     fi
-    if [[ -d "$CARM_REPO/catalog" ]]; then
-        printf '[ok] JSON package catalog is included in the main snapshot\n'
-    elif [[ -d "$CARM_APP_REPO/catalog" ]]; then
-        printf '[--] package catalog exists in the legacy snapshot; run carm update\n'
+    if [[ -d "$CARM_ROOT/catalog" ]]; then
+        printf '[ok] JSON package catalog is present\n'
     else
         printf '[--] JSON package catalog is not installed\n'
     fi
     printf 'Shared libraries: %s\n' "$CARM_LIB_DIR"
-    if [[ -f "$CARM_REPO/.carm-revision" ]]; then printf '[ok] manager snapshot revision %s\n' "$(cat "$CARM_REPO/.carm-revision")"; else printf '[missing] manager snapshot revision is missing\n'; fi
+    if [[ -d "$CARM_ROOT/.git" ]]; then
+        printf '[ok] git checkout %s\n' "$(git -C "$CARM_ROOT" rev-parse --short HEAD 2>/dev/null || printf unknown)"
+    elif [[ -f "$CARM_ROOT/.carm-revision" ]]; then
+        printf '[ok] manager revision %s\n' "$(cat "$CARM_ROOT/.carm-revision")"
+    else
+        printf '[--] manager revision metadata is missing\n'
+    fi
     for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
         if [[ -n "${!var:-}" ]]; then printf '[ok] %s=%s\n' "$var" "${!var}"; else printf '[--] %s is unset\n' "$var"; fi
     done
     if [[ -f "$CARM_ENV_DIR/asound.conf" ]]; then printf '[ok] CARM ALSA configuration exists\n'; else printf '[--] CARM ALSA configuration not installed\n'; fi
 }
 _self_uninstall() {
-    local uninstaller="$CARM_REPO/carm-uninstaller.sh"
+    local uninstaller="$(_repo_dir)/carm-uninstaller.sh"
     [[ -x "$uninstaller" ]] || _die "CARM uninstaller is missing: $uninstaller"
     exec "$uninstaller"
 }
@@ -1117,7 +1059,13 @@ main() {
     [[ "$CARM_VERBOSE" != 1 ]] || sudo_args+=(--verbose)
     if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
         case "$command" in
-            update|upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@" ;;
+            update)
+                if [[ ! -d "$CARM_ROOT/.git" ]]; then
+                    _have sudo || _die "sudo is required for this operation"
+                    exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@"
+                fi
+                ;;
+            upgrade|rollback) _have sudo || _die "sudo is required for this operation"; exec sudo -E "$(readlink -f -- "${BASH_SOURCE[0]}")" "${sudo_args[@]}" "$@" ;;
             install|uninstall|remove)
                 if [[ "$command" != "install" || $# -ge 2 ]]; then
                     _have sudo || _die "sudo is required for this operation"
@@ -1151,9 +1099,9 @@ main() {
         update)
             shift
             if [[ $# -eq 0 ]]; then
-                _update_repo "$CARM_REPO" "CARM"
+                _update_repo "$CARM_ROOT" "CARM"
             elif [[ "$1" == "catalog" || "$1" == "apps" ]]; then
-                _update_repo "$CARM_REPO" "CARM"
+                _update_repo "$CARM_ROOT" "CARM"
             else
                 _die "usage: carm update [catalog|apps]"
             fi

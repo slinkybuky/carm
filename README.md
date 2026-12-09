@@ -12,15 +12,22 @@ Run this command from anywhere:
 curl -fsSL https://raw.githubusercontent.com/slinkybuky/carm/main/carm-installer.sh | sudo bash
 ```
 
-The installer installs the CARM command, the `carm uninstall` helper, and
-shared environment configuration. It does not install applications.
+The installer puts the repository files directly in `/usr/local/share/carm`.
+`/usr/local/bin/carm` is a symlink to `/usr/local/share/carm/carm`; applications
+and generated data live alongside the repository files in `apps/`, `lib/`, and
+`tools/`. It does not install applications.
 
-CARM installs its files under:
+You can also clone the repository directly into `/usr/local/share/carm` and
+use it without the installer:
 
-- `/usr/local/share/carm/repo` contains the `main` branch, including the JSON package catalog.
+```bash
+sudo git clone https://github.com/slinkybuky/carm.git /usr/local/share/carm
+sudo ln -s /usr/local/share/carm/carm /usr/local/bin/carm
+sudo /usr/local/share/carm/carm __bootstrap_jq
+```
 
-Installed applications remain under `/usr/local/share/carm/apps`; shared
-runtime libraries are stored under `/usr/local/share/carm/lib`.
+The scripts and `catalog/` and `environment/` directories have the same layout
+as the Git repository.
 
 After installation, run:
 
@@ -55,10 +62,10 @@ carm doctor
 carm <application-command>     # foreground/terminal launch
 ```
 
-`carm uninstall` removes CARM, its managed applications and versions, shared
-libraries, generated launchers, and CARM state. It runs each installed
-package's uninstall commands; application data outside CARM-managed
-directories is preserved.
+`carm uninstall` removes CARM-managed applications and versions, shared
+libraries, generated launchers, and state. For a regular installation it also
+removes the CARM files; when run from a Git checkout it leaves the checkout in
+place. It runs each installed package's uninstall commands.
 
 Install and uninstall commands show concise progress by default. Pass `-v`
 before the command (for example, `carm -v install osu`) or after the package
@@ -120,11 +127,12 @@ being duplicated in osu's app directory.
 Interactive invocations check GitHub for newer branch revisions at most once
 every 15 minutes. If an update is available, CARM asks before downloading and
 activating it. Network errors, timeouts, and non-interactive invocations are
-silent. Updates are refused if local files in a managed snapshot have changed.
+silent. For direct Git checkouts, `carm update` uses `git pull --ff-only`;
+archive installations refuse updates if local files have changed.
 
-`carm update` updates the CARM and package catalog snapshot from `main`.
+`carm update` updates the CARM files and package catalog from `main`.
 `carm update catalog` and `carm update apps` remain available as compatibility
-aliases; they also update the `main` snapshot.
+aliases; they update the same CARM directory.
 
 ## Important initial limitations
 

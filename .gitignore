@@ -1,0 +1,6 @@
+/apps/
+/lib/
+/tools/
+/.carm-revision
+/.carm-tree-hash
+/.update*/

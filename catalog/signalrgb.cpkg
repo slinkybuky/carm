@@ -1,0 +1,23 @@
+CPKG_FORMAT_VERSION=1
+CPKG_NAME="signalrgb"
+CPKG_VERSION="2.5.85-7583"
+CPKG_DESCRIPTION="RGB lighting control software"
+CPKG_DOWNLOAD_URL="https://pkgs.signalrgb.com/apt/pool/beta/main/s/signalrgb/signalrgb_2.5.85-7583_amd64.deb"
+CPKG_FILENAME="signalrgb_2.5.85-7583_amd64.deb"
+CPKG_SHA256="a4a8bc87da20c208a07bcfbf305c991368b61c083ececd2753f3028bc122f1c8"
+CPKG_TYPE="file"
+CPKG_EXECUTABLE="opt/signalrgb/SignalRgb"
+CPKG_LAUNCHER_NAME="signalrgb"
+CPKG_DESKTOP_NAME="SignalRGB"
+CPKG_CATEGORY="Utility"
+
+CPKG_DEPENDENCIES=("libstdc++6")
+
+CPKG_INSTALL_COMMANDS=(
+    'bsdtar -xOf "$DOWNLOAD_FILE" data.tar.zst | bsdtar -xf - -C "$APP_DIR"'
+)
+
+CPKG_PATCH_COMMANDS=()
+CPKG_UNINSTALL_COMMANDS=()
+CPKG_ARGUMENTS=()
+CPKG_MIME_TYPES=()

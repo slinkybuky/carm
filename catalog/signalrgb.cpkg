@@ -11,7 +11,7 @@ CPKG_LAUNCHER_NAME="signalrgb"
 CPKG_DESKTOP_NAME="SignalRGB"
 CPKG_CATEGORY="Utility"
 
-CPKG_DEPENDENCIES=("libatk1.0-0t64" "libatomic1" "libgdk-pixbuf-2.0-0" "libgl1" "libglx0" "libgtk-3-0t64" "libopengl0" "libpipewire-0.3-0t64" "libpulse0" "libsecret-1-0" "libstdc++6" "libtesseract5" "libxcb-cursor0" "libxcb-icccm4" "libxcb-image0" "libxcb-keysyms1" "libxcb-render-util0" "libxcb-util1" "libxcomposite1" "libxdamage1" "libxext6" "libxfixes3" "libxi6" "libxkbcommon-x11-0" "libxkbfile1" "libxrandr2" "libxrender1" "libxshmfence1" "libxss1" "libxtst6" "libgit2-1.9")
+CPKG_DEPENDENCIES=("libatk1.0-0t64" "libatomic1" "libgdk-pixbuf-2.0-0" "libgl1" "libglx0" "libgtk-3-0t64" "libopengl0" "libpipewire-0.3-0t64" "libpulse0" "libsecret-1-0" "libstdc++6" "libtesseract5" "libxcb-cursor0" "libxcb-icccm4" "libxcb-image0" "libxcb-keysyms1" "libxcb-render-util0" "libxcb-util1" "libxcomposite1" "libxdamage1" "libxext6" "libxfixes3" "libxi6" "libxkbcommon-x11-0" "libxkbfile1" "libxrandr2" "libxrender1" "libxshmfence1" "libxss1" "libxtst6" "libgit2-1.9" "libleptonica6")
 
 CPKG_INSTALL_COMMANDS=(
     'bsdtar -xOf "$DOWNLOAD_FILE" data.tar.zst | bsdtar -xf - -C "$APP_DIR"'

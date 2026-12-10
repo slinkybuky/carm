@@ -130,7 +130,7 @@ _load_package() {
     CPKG_FORMAT_VERSION= CPKG_NAME= CPKG_VERSION= CPKG_DESCRIPTION=
     CPKG_DOWNLOAD_URL= CPKG_FILENAME= CPKG_TYPE= CPKG_EXECUTABLE=
     CPKG_LAUNCHER_NAME= CPKG_DESKTOP_NAME= CPKG_SHA256= CPKG_COMPOSE_FILE=
-    CPKG_EXTRACT_APPIMAGE=false CPKG_TERMINAL=false CPKG_ICON=
+    CPKG_DEB_PACKAGE= CPKG_EXTRACT_APPIMAGE=false CPKG_TERMINAL=false CPKG_ICON=
     CPKG_CATEGORY=Utility
     CPKG_DEPENDENCIES=() CPKG_INSTALL_COMMANDS=() CPKG_PATCH_COMMANDS=()
     CPKG_UNINSTALL_COMMANDS=() CPKG_ARGUMENTS=() CPKG_MIME_TYPES=()
@@ -140,8 +140,8 @@ _load_package() {
         _die "$manifest: CPKG_NAME does not match package name $expected_name"
     for key in CPKG_FORMAT_VERSION CPKG_NAME CPKG_VERSION CPKG_DESCRIPTION \
         CPKG_DOWNLOAD_URL CPKG_FILENAME CPKG_TYPE CPKG_EXECUTABLE \
-        CPKG_LAUNCHER_NAME CPKG_DESKTOP_NAME CPKG_SHA256 CPKG_COMPOSE_FILE CPKG_EXTRACT_APPIMAGE \
-        CPKG_TERMINAL CPKG_ICON CPKG_CATEGORY; do
+        CPKG_LAUNCHER_NAME CPKG_DESKTOP_NAME CPKG_SHA256 CPKG_COMPOSE_FILE CPKG_DEB_PACKAGE \
+        CPKG_EXTRACT_APPIMAGE CPKG_TERMINAL CPKG_ICON CPKG_CATEGORY; do
         declaration="$(declare -p "$key" 2>/dev/null)" ||
             _die "$manifest: $key must be a scalar"
         if [[ "$declaration" =~ ^declare\ -([a-zA-Z]+)\  ]]; then
@@ -162,8 +162,17 @@ _load_package() {
     [[ -n "$CPKG_FILENAME" && "$CPKG_FILENAME" != "." && "$CPKG_FILENAME" != ".." &&
        "$CPKG_FILENAME" != */* && "$CPKG_FILENAME" != *\\* ]] ||
         _die "$manifest: CPKG_FILENAME must be a simple file name"
-    [[ "$CPKG_TYPE" == appimage || "$CPKG_TYPE" == archive || "$CPKG_TYPE" == file ]] ||
-        _die "$manifest: CPKG_TYPE must be appimage, archive, or file"
+    [[ "$CPKG_TYPE" == appimage || "$CPKG_TYPE" == archive || "$CPKG_TYPE" == file || "$CPKG_TYPE" == deb ]] ||
+        _die "$manifest: CPKG_TYPE must be appimage, archive, file, or deb"
+    if [[ "$CPKG_TYPE" == deb ]]; then
+        [[ "$CPKG_FILENAME" == *.deb ]] ||
+            _die "$manifest: CPKG_FILENAME must end in .deb for deb packages"
+        [[ -z "$CPKG_DEB_PACKAGE" || "$CPKG_DEB_PACKAGE" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] ||
+            _die "$manifest: invalid CPKG_DEB_PACKAGE"
+    else
+        [[ -z "$CPKG_DEB_PACKAGE" ]] ||
+            _die "$manifest: CPKG_DEB_PACKAGE is only valid for deb packages"
+    fi
     [[ "$CPKG_EXECUTABLE" != /* ]] || _die "$manifest: CPKG_EXECUTABLE must be relative"
     IFS=/ read -r -a path_parts <<< "$CPKG_EXECUTABLE"
     for item in "${path_parts[@]}"; do
@@ -226,6 +235,7 @@ _load_package() {
     PKG_LAUNCHER_NAME="$CPKG_LAUNCHER_NAME"
     PKG_DESKTOP_NAME="$CPKG_DESKTOP_NAME"
     PKG_SHA256="$CPKG_SHA256"
+    PKG_DEB_PACKAGE="$CPKG_DEB_PACKAGE"
     PKG_APPIMAGE_EXTRACT="$CPKG_EXTRACT_APPIMAGE"
     PKG_TERMINAL="$CPKG_TERMINAL"
     PKG_ICON="$CPKG_ICON"
@@ -369,6 +379,55 @@ _read_deb_bytes() {
     actual="$(wc -c < "$destination")"
     actual="${actual//[[:space:]]/}"
     [[ "$actual" == "$length" ]] || _die "truncated Debian package archive"
+}
+_deb_metadata() {
+    local deb="$1" field="$2"
+    _have dpkg-deb || _die "dpkg-deb is required to inspect Debian application packages"
+    dpkg-deb --field "$deb" "$field" 2>/dev/null
+}
+_deb_host_architecture() {
+    local arch=""
+    if _have dpkg; then
+        arch="$(dpkg --print-architecture 2>/dev/null || true)"
+    fi
+    if [[ -n "$arch" ]]; then
+        printf '%s\n' "$arch"
+        return 0
+    fi
+    case "$(uname -m)" in
+        x86_64) printf 'amd64\n' ;;
+        aarch64|arm64) printf 'arm64\n' ;;
+        armv7l|armv8l) printf 'armhf\n' ;;
+        i386|i486|i586|i686) printf 'i386\n' ;;
+        ppc64le) printf 'ppc64el\n' ;;
+        riscv64) printf 'riscv64\n' ;;
+        s390x) printf 's390x\n' ;;
+        *) return 1 ;;
+    esac
+}
+_validate_deb_package() {
+    local deb="$1" package version architecture host_arch
+    [[ -f "$deb" && -s "$deb" ]] || _die "Debian package is missing or empty: $deb"
+    _have dpkg-deb || _die "dpkg-deb is required to validate .deb packages"
+    package="$(_deb_metadata "$deb" Package)" || _die "could not read Debian package name"
+    version="$(_deb_metadata "$deb" Version)" || _die "could not read Debian package version"
+    architecture="$(_deb_metadata "$deb" Architecture)" || _die "could not read Debian package architecture"
+    [[ "$package" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || _die "Debian package has an invalid Package field: $package"
+    [[ -n "$version" && "$version" != *$'\n'* && "$version" != *$'\r'* ]] ||
+        _die "Debian package has an invalid Version field"
+    [[ "$architecture" =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+        _die "Debian package has an invalid Architecture field: $architecture"
+    if [[ -n "$PKG_DEB_PACKAGE" && "$package" != "$PKG_DEB_PACKAGE" ]]; then
+        _die "Debian package name mismatch: expected $PKG_DEB_PACKAGE, got $package"
+    fi
+    host_arch="$(_deb_host_architecture)" ||
+        _die "could not determine the host Debian architecture"
+    [[ "$architecture" == all || "$architecture" == "$host_arch" ]] ||
+        _die "Debian package architecture mismatch: package is $architecture, container is $host_arch"
+    CARM_DEB_PACKAGE="$package"
+    CARM_DEB_VERSION="$version"
+    CARM_DEB_ARCHITECTURE="$architecture"
+    _detail "  Debian package: $package $version ($architecture)"
 }
 _extract_deb_package() {
     local deb="$1" destination="$2" temp_dir="$3" offset=8 header_file header
@@ -554,25 +613,93 @@ exec "$CARM_BIN_DIR/carm" launch --detached "$package" "\$@"
 EOF
     chmod 0755 "$target"
 }
+_desktop_field() {
+    local file="$1" key="$2"
+    awk -v key="$key" '
+        /^\[Desktop Entry\]$/ { section=1; next }
+        /^\[/ { if (section) exit; next }
+        section && index($0, key "=") == 1 {
+            sub("^" key "=", "")
+            sub(/\r$/, "")
+            print
+            exit
+        }
+    ' "$file"
+}
 _write_desktop_entry() {
     local name="$1" app_dir="$2" target_home desktop_dir
+    local desktop_name icon terminal categories comment mime_types startup_wm_class source_desktop source_icon
+    local candidate
+    local -a desktop_files=()
     target_home="$(_target_home)"
     desktop_dir="$target_home/.local/share/applications"
-    local desktop_name icon terminal
     desktop_name="$(_safe_desktop_value "${PKG_DESKTOP_NAME:-$name}")"
     icon="${PKG_ICON:-}"
     terminal="${PKG_TERMINAL:-false}"
+    categories="${PKG_CATEGORY:-Utility}"
+    comment=""
+    mime_types=""
+    startup_wm_class=""
+    if (( ${#PKG_MIME_TYPES[@]} > 0 )); then
+        printf -v mime_types '%s;' "${PKG_MIME_TYPES[@]}"
+    fi
+    if [[ "$PKG_TYPE" == deb ]]; then
+        while IFS= read -r -d '' candidate; do
+            desktop_files+=("$candidate")
+        done < <(find "$app_dir/usr/share/applications" "$app_dir/usr/local/share/applications" \
+            -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null | sort -z)
+        source_desktop=""
+        for candidate in "${desktop_files[@]}"; do
+            if [[ -n "${PKG_DEB_PACKAGE:-}" && "$(basename -- "$candidate")" == "$PKG_DEB_PACKAGE.desktop" ]]; then
+                source_desktop="$candidate"
+                break
+            fi
+        done
+        [[ -n "$source_desktop" || ${#desktop_files[@]} -eq 0 ]] || source_desktop="${desktop_files[0]}"
+        if [[ -n "$source_desktop" ]]; then
+            if [[ "$desktop_name" == "$PKG_NAME" ]]; then
+                desktop_name="$(_safe_desktop_value "$(_desktop_field "$source_desktop" Name)")"
+                [[ -n "$desktop_name" ]] || desktop_name="$PKG_NAME"
+            fi
+            [[ -n "$icon" ]] || icon="$(_desktop_field "$source_desktop" Icon)"
+            source_icon="$icon"
+            if [[ -n "$source_icon" && "$source_icon" == /* && -f "$app_dir$source_icon" ]]; then
+                icon="$app_dir$source_icon"
+            elif [[ -n "$source_icon" && -f "$app_dir/usr/share/pixmaps/$source_icon" ]]; then
+                icon="$app_dir/usr/share/pixmaps/$source_icon"
+            elif [[ -n "$source_icon" && -f "$app_dir/usr/share/pixmaps/$source_icon.png" ]]; then
+                icon="$app_dir/usr/share/pixmaps/$source_icon.png"
+            elif [[ -n "$source_icon" && -d "$app_dir/usr/share/icons" ]]; then
+                candidate="$(find "$app_dir/usr/share/icons" -type f \
+                    \( -name "$source_icon" -o -name "$source_icon.*" \) -print -quit 2>/dev/null || true)"
+                [[ -z "$candidate" ]] || icon="$candidate"
+            fi
+            [[ "$terminal" != false ]] || terminal="$(_desktop_field "$source_desktop" Terminal)"
+            [[ -n "$terminal" ]] || terminal=false
+            [[ "$categories" != Utility ]] || categories="$(_desktop_field "$source_desktop" Categories)"
+            [[ -n "$categories" ]] || categories=Utility
+            comment="$(_safe_desktop_value "$(_desktop_field "$source_desktop" Comment)")"
+            startup_wm_class="$(_safe_desktop_value "$(_desktop_field "$source_desktop" StartupWMClass)")"
+            [[ -n "$mime_types" ]] || mime_types="$(_desktop_field "$source_desktop" MimeType)"
+        fi
+    fi
+    if [[ -n "${PKG_ICON:-}" && -f "$app_dir/$PKG_ICON" ]]; then
+        icon="$app_dir/$PKG_ICON"
+    elif [[ -n "${PKG_ICON:-}" && "$PKG_ICON" == */* && ! -f "$app_dir/$PKG_ICON" ]]; then
+        icon=""
+    fi
     mkdir -p "$desktop_dir"
     {
         printf '[Desktop Entry]\n'
         printf 'Type=Application\n'
-        printf 'Name=%s\n' "$desktop_name"
+        printf 'Name=%s\n' "$(_safe_desktop_value "${desktop_name:-$name}")"
+        [[ -z "$comment" ]] || printf 'Comment=%s\n' "$comment"
+        [[ -z "$startup_wm_class" ]] || printf 'StartupWMClass=%s\n' "$startup_wm_class"
         printf 'Exec=%s/carm launch --detached %s %%U\n' "$CARM_BIN_DIR" "$name"
         printf 'Terminal=%s\n' "$terminal"
-        printf 'Categories=%s;\n' "${PKG_CATEGORY:-Utility}"
-        if [[ -n "$icon" && -f "$app_dir/$icon" ]]; then
-            printf 'Icon=%s\n' "$app_dir/$icon"
-        fi
+        printf 'Categories=%s\n' "$categories"
+        [[ -z "$icon" ]] || printf 'Icon=%s\n' "$icon"
+        [[ -z "$mime_types" ]] || printf 'MimeType=%s\n' "$mime_types"
     } > "$desktop_dir/carm-$name.desktop"
     if [[ -n "${SUDO_USER:-}" ]] && _have chown; then
         chown "$SUDO_USER" "$desktop_dir/carm-$name.desktop" 2>/dev/null || true
@@ -734,6 +861,13 @@ _install_package() {
             fi
             ;;
         file) _run_with_progress "Staging package" cp -- "$DOWNLOAD_FILE" "$stage/$PKG_FILENAME" ;;
+        deb)
+            _validate_deb_package "$DOWNLOAD_FILE"
+            _extract_deb_package "$DOWNLOAD_FILE" "$stage" "$download_dir"
+            printf 'package=%s\nversion=%s\narchitecture=%s\n' \
+                "$CARM_DEB_PACKAGE" "$CARM_DEB_VERSION" "$CARM_DEB_ARCHITECTURE" \
+                > "$stage/.carm-deb-metadata"
+            ;;
         archive)
             case "$PKG_FILENAME" in
                 *.tar.gz|*.tgz) _run_with_progress "Extracting archive" tar -xzf "$DOWNLOAD_FILE" -C "$stage" ;;
@@ -1112,10 +1246,12 @@ _doctor() {
     for tool in curl tar sha256sum; do
         if _have "$tool"; then printf '[ok] %s\n' "$tool"; else printf '[missing] %s\n' "$tool"; fi
     done
-    if _have dpkg-deb || { _have dd && _have head && _have tail; }; then
-        printf '[ok] Debian package extractor\n'
+    if _have dpkg-deb; then
+        printf '[ok] Debian package inspection and extraction\n'
+    elif _have dd && _have head && _have tail; then
+        printf '[partial] Debian dependency extraction fallback available; .deb applications need dpkg-deb\n'
     else
-        printf '[missing] dpkg-deb or dd/head/tail is required for shared libraries\n'
+        printf '[missing] dpkg-deb (or dd/head/tail for dependency extraction fallback)\n'
     fi
     printf '[ok] official CPKG repository: https://github.com/%s (fetched on demand)\n' "$CARM_GITHUB_REPO"
     if [[ -s "$CARM_STATE/repos" ]]; then
@@ -1236,6 +1372,9 @@ main() {
             [[ -L "$CARM_APPS/$PKG_NAME/current" || -d "$CARM_APPS/$PKG_NAME/current" ]] && status="installed"
             printf '%s — %s\nVersion: %s\nStatus: %s\nDownload: %s\nType: %s\n' \
                 "$PKG_NAME" "${PKG_DESCRIPTION:-}" "$PKG_VERSION" "$status" "$PKG_URL" "$PKG_TYPE"
+            if [[ "$PKG_TYPE" == deb ]]; then
+                printf 'Debian package: %s\n' "${PKG_DEB_PACKAGE:-auto-detected}"
+            fi
             ;;
         update)
             shift

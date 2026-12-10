@@ -951,43 +951,64 @@ _remove_package() {
     rm -f -- "$CARM_STATE/installed/$name"
     _note "Removed $name."
 }
+
 _launch_package() {
     local mode="$1" name="$2"; shift 2
     local base="$CARM_APPS/$name" current executable arg library_dir library_path="" status
-    [[ -L "$base/current" || -d "$base/current" ]] || _die "application is not installed: $name"
+
+    [[ -L "$base/current" || -d "$base/current" ]] ||
+        _die "application is not installed: $name"
+
     current="$(readlink -f "$base/current")"
     APP_DIR="$current"
+
     if [[ -f "$current/.cpkg" ]] && _is_cpkg_shell "$current/.cpkg"; then
         _load_package "$current/.cpkg"
     else
         _load_package "$name"
-        [[ ! -d "$current/lib" ]] ||
-            library_path="$current/lib"
     fi
+
     executable="$current/$PKG_EXECUTABLE"
-    [[ -x "$executable" ]] || _die "$name: executable is missing or not executable"
+    [[ -x "$executable" ]] ||
+        _die "$name: executable is missing or not executable"
+
     export CARM_LIB_DIR
+
+    # Include every application-bundled library directory.
+    while IFS= read -r -d '' library_dir; do
+        library_path="${library_path:+$library_path:}$library_dir"
+    done < <(find "$current" -type d -name lib -print0)
+
+    # Include CARM-managed shared dependencies.
     if [[ -f "$current/.carm-libraries" ]]; then
         while IFS= read -r library_dir; do
             [[ -n "$library_dir" ]] || continue
-            [[ -d "$library_dir" ]] || _die "$name: shared library directory is missing: $library_dir"
+            [[ -d "$library_dir" ]] ||
+                _die "$name: shared library directory is missing: $library_dir"
             library_path="${library_path:+$library_path:}$library_dir"
         done < "$current/.carm-libraries"
     fi
+
+    # Preserve inherited library paths.
     if [[ -n "$library_path" ]]; then
         export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
+
     if [[ "$PKG_APPIMAGE_EXTRACT" == true ]]; then
         export APPDIR="$current/squashfs-root"
     fi
+
     if [[ -n "$PKG_COMPOSE_FILE" && -f "$current/$PKG_COMPOSE_FILE" ]]; then
         export XCOMPOSEFILE="$current/$PKG_COMPOSE_FILE"
     fi
+
     if [[ -f "$CARM_ENV_DIR/environment.sh" ]]; then
         # shellcheck source=/dev/null
         source "$CARM_ENV_DIR/environment.sh"
     fi
+
     local -a args=("${PKG_ARGS[@]}" "$@")
+
     if [[ "$mode" == "--detached" ]]; then
         nohup "$executable" "${args[@]}" >/dev/null 2>&1 </dev/null &
     else
@@ -996,8 +1017,11 @@ _launch_package() {
             _detail "  Executable: $executable"
             _detail "  App directory: $current"
             [[ -z "${APPDIR:-}" ]] || _detail "  APPDIR: $APPDIR"
-            [[ -z "${LD_LIBRARY_PATH:-}" ]] || _detail "  LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
-            [[ -z "${XCOMPOSEFILE:-}" ]] || _detail "  XCOMPOSEFILE: $XCOMPOSEFILE"
+            [[ -z "${LD_LIBRARY_PATH:-}" ]] ||
+                _detail "  LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
+            [[ -z "${XCOMPOSEFILE:-}" ]] ||
+                _detail "  XCOMPOSEFILE: $XCOMPOSEFILE"
+
             if "$executable" "${args[@]}"; then
                 _note "$name exited with status 0."
                 return 0
@@ -1006,6 +1030,7 @@ _launch_package() {
                 _die "$name exited with status $status"
             fi
         fi
+
         exec "$executable" "${args[@]}"
     fi
 }

@@ -11,7 +11,7 @@ CPKG_LAUNCHER_NAME="signalrgb"
 CPKG_DESKTOP_NAME="SignalRGB"
 CPKG_CATEGORY="Utility"
 
-CPKG_DEPENDENCIES=("libstdc++6")
+CPKG_DEPENDENCIES=("libstdc++6" "libxrandr2")
 
 CPKG_INSTALL_COMMANDS=(
     'bsdtar -xOf "$DOWNLOAD_FILE" data.tar.zst | bsdtar -xf - -C "$APP_DIR"'
